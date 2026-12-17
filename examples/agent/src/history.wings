@@ -1,0 +1,70 @@
+import "@journal" { Replay }
+import "@data" { int_field, str_field }
+
+pub struct Receipt {
+  outcome: str,
+  status: int,
+  note_id: int,
+}
+
+pub fn number(doc: json, key: str) -> int => int_field(doc, key) ?? 0
+pub fn text(doc: json, key: str) -> str => str_field(doc, key) ?? ""
+
+pub fn requests(view: json) -> json => view.get("requests") ?? json::object()
+
+pub fn receipt(view: json, key: int) -> Receipt {
+  let entry = requests(view).get(f"{key}") ?? json::object()
+  let outcome = text(entry, "outcome")
+  Receipt(if outcome == "" { "missing" } else { outcome }, number(entry, "status"), number(entry, "note"))
+}
+
+pub fn intent(key: int, method: str, note_id: int, title: str) -> json {
+  let command = json::object().set("method", json::str(method)).set("note", json::int(note_id)).set("title", json::str(title))
+  json::object().set("key", json::int(key)).set("command", command)
+}
+
+pub fn finish(key: int, outcome: str) -> json {
+  json::object().set("key", json::int(key)).set("outcome", json::str(outcome))
+}
+
+pub fn completion(key: int, status: int, body: bytes) -> json {
+  let note = json::parse(body.to_str()) ?? json::object()
+  let title = text(note, "title")
+  let event = finish(key, "completed").set("status", json::int(status)).set("note", json::int(number(note, "id")))
+  if title.len() <= 384 && json::str(title).render().bytes().len() <= 384 {
+    return event.set("title", json::str(title))
+  }
+  event
+}
+
+pub fn apply_event(view: json, event: json) -> json {
+  let key = number(event, "key")
+  let index = requests(view)
+  if let command = event.get("command") {
+    let entry = json::object().set("command", command).set("outcome", json::str("uncertain"))
+    return view.set("requests", index.set(f"{key}", entry))
+  }
+  let previous = index.get(f"{key}") ?? fail("missing intent")
+  let outcome = text(event, "outcome")
+  let status = number(event, "status")
+  let note_id = number(event, "note")
+  let entry = previous.set("outcome", json::str(outcome)).set("status", json::int(status)).set("note", json::int(note_id))
+  var next = view.set("requests", index.set(f"{key}", entry)).set(outcome, json::int(number(view, outcome) + 1))
+  if outcome == "completed" {
+    next = next.set("last_status", json::int(status)).set("last_note", json::int(note_id))
+    let title = text(event, "title")
+    if title != "" {
+      let order = text(view, "order")
+      next = next.set("order", json::str(f"{order}{title}|"))
+    }
+  }
+  next
+}
+
+pub fn recover(record: Replay) -> json {
+  var view = record.snapshot
+  for offset in 0..record.events.len() {
+    view = apply_event(view, record.events.at(offset) ?? fail("missing event"))
+  }
+  view
+}

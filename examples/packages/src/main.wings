@@ -1,0 +1,20 @@
+import "@web" { response }
+import "@url" { target }
+import "@data" { int_field }
+import "@time" { utc }
+import "@log" { line, Level }
+import "@metrics" { summary }
+
+actor Main {
+  on report(request: str, raw: str) -> str {
+    let route = target(request) else { return response(400, json::null()).render() }
+    let snapshot = json::parse(raw) else { return response(400, json::null()).render() }
+    let message = summary(snapshot) else { return response(422, json::null()).render() }
+    if route.path == "/summary" { return response(200, json::str(message)).render() }
+    if route.path != "/log" { return response(404, json::null()).render() }
+    let timestamp = int_field(snapshot, "time_ms") else { return response(422, json::null()).render() }
+    let date = utc(timestamp) else { return response(422, json::null()).render() }
+    let fields = json::object().set("utc_year", json::int(date.year))
+    line(Level::Info, Level::Info, timestamp, message, fields) ?? fail("missing log line")
+  }
+}

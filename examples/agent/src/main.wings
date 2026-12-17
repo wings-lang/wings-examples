@@ -1,0 +1,30 @@
+pub import "./session" { Session }
+
+const MAX_SESSIONS = 64
+
+actor Registry {
+  state directory: map<int, pid<Session>> = #{}
+
+  on open(session_id: int, service: str, budget: int) -> str {
+    if session_id <= 0 || session_id > 65535 { return "invalid_id" }
+    if budget <= 0 || budget > 86400000 { return "invalid_budget" }
+    if directory.contains(session_id) { return "exists" }
+    if directory.len() >= MAX_SESSIONS { return "full" }
+    let session = spawn Session(session_id, service, budget)
+    session.tell(start(self))
+    session.monitor(session_down)
+    directory = directory.set(session_id, session)
+    "opened"
+  }
+
+  on down session_down(dead: pid<Session>, reason: ExitReason) {
+    for (session_id, session) in directory {
+      if session == dead {
+        directory = directory.remove(session_id)
+        break
+      }
+    }
+  }
+
+  on sessions(session_id: int) -> pid<Session>? => directory.get(session_id)
+}

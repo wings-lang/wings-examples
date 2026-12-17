@@ -1,0 +1,33 @@
+{
+  "name": "snapshot-report",
+  "kind": "app",
+  "wings": "0.0.6",
+  "entry": "src/main.wings",
+  "start": "Main",
+  "dependencies": {
+    "data": {
+      "url": "https://github.com/wings-lang/wings-json/archive/387dadba5c84e4d4ef66d500eafaedc388da97ac.tar.gz",
+      "hash": "sha256:7daa4c7f36bd2fa296b1066c33ec47b12b659e906add96511b60e97c8dedabba"
+    },
+    "log": {
+      "url": "https://github.com/wings-lang/wings-log/archive/b77d686ca761cfad2846ef3f1147a8bc83372387.tar.gz",
+      "hash": "sha256:c49a04f1fc8ec5b56ecdeb6fa05541aceabb261afba57aa27a67801140d30a0c"
+    },
+    "metrics": {
+      "url": "https://github.com/wings-lang/wings-metrics/archive/13eedd45b414d1277ac2f5eadb88ff187b1e53a3.tar.gz",
+      "hash": "sha256:c6f4362aa033f8d336dab8f0e4adf96da26f80b2723842899ce90c55f8a3220f"
+    },
+    "time": {
+      "url": "https://github.com/wings-lang/wings-time/archive/03f43483b211268e3e4adf1bc55affd5caea9fba.tar.gz",
+      "hash": "sha256:d8910bd822304b4de88aa92a7a52b478784be14ef78b9f1bcd497665768dc60b"
+    },
+    "url": {
+      "url": "https://github.com/wings-lang/wings-url/archive/86b08b1df07a7987fd0115cd92cfe10595a920f5.tar.gz",
+      "hash": "sha256:21c7cedc76605894fc2c851b33a808362d49450eb256f1e9a1fcf4cc51eda63f"
+    },
+    "web": {
+      "url": "https://github.com/wings-lang/wings-web/archive/e2a3728684636f5c5092923a7971f6183b04e0a4.tar.gz",
+      "hash": "sha256:32ebddf49b931579af09b3f4714c9edc34579f0bdf34d30df2940e0d60c7940b"
+    }
+  }
+}

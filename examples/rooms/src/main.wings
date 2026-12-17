@@ -1,0 +1,29 @@
+pub import "./room" { Room }
+
+const MAX_ROOMS = 128
+
+actor Registry {
+  state directory: map<int, pid<Room>> = #{}
+
+  on create(room_id: int) -> str {
+    if room_id <= 0 { return "invalid_id" }
+    if directory.contains(room_id) { return "exists" }
+    if directory.len() >= MAX_ROOMS { return "full" }
+    let room = spawn Room()
+    room.tell(start(self))
+    room.monitor(room_down)
+    directory = directory.set(room_id, room)
+    "created"
+  }
+
+  on down room_down(dead: pid<Room>, reason: ExitReason) {
+    for (room_id, room) in directory {
+      if room == dead {
+        directory = directory.remove(room_id)
+        break
+      }
+    }
+  }
+
+  on rooms(room_id: int) -> pid<Room>? => directory.get(room_id)
+}

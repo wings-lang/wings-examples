@@ -1,0 +1,53 @@
+const MAX_MEMBERS = 32
+const IDLE_WINDOW = 5m
+
+pub actor Room {
+  state users: map<int, bool> = #{}
+  state roster: [int] = []
+  state touched = false
+
+  on start(owner: pid) {
+    owner.monitor(owner_down)
+    self.send_after(IDLE_WINDOW, check_idle)
+  }
+
+  on down owner_down(dead: pid, reason: ExitReason) {
+    self.stop()
+  }
+
+  on check_idle {
+    if !touched { self.stop() }
+    touched = false
+    self.send_after(IDLE_WINDOW, check_idle)
+  }
+
+  on join(user_id: int) -> str {
+    if user_id <= 0 { return "invalid_id" }
+    touched = true
+    if users.contains(user_id) { return "present" }
+    if users.len() >= MAX_MEMBERS { return "full" }
+    users = users.set(user_id, true)
+    roster = []
+    "joined"
+  }
+
+  on leave(user_id: int) -> str {
+    if user_id <= 0 { return "invalid_id" }
+    touched = true
+    if !users.contains(user_id) { return "absent" }
+    users = users.remove(user_id)
+    roster = []
+    "left"
+  }
+
+  on members -> [int] {
+    touched = true
+    if !roster.is_empty() { return roster }
+    var result: [int] = []
+    for (user_id, _) in users {
+      result = [user_id, ..result]
+    }
+    roster = result
+    result
+  }
+}

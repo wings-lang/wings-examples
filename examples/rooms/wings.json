@@ -1,0 +1,8 @@
+{
+  "name": "rooms",
+  "kind": "app",
+  "wings": "0.0.6",
+  "entry": "src/main.wings",
+  "start": "Registry",
+  "http_route": "rooms:Room:join,leave,members"
+}
