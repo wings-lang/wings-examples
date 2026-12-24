@@ -33,6 +33,7 @@ class NotesHandler(BaseHTTPRequestHandler):
     committed = threading.Event()
     release = threading.Event()
     calls = []
+    titles = []
 
     def parse_request(self):
         if not super().parse_request():
@@ -74,11 +75,20 @@ class NotesHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "unknown path"})
             return
         payload = self.read_body()
+        title = str(payload.get("title", ""))
+        with self.lock:
+            NotesHandler.titles.append(title)
         self.stall_if_slow(payload)
+        if title.startswith("fail:"):
+            self.send_json(500, {"error": "injected"})
+            return
+        if title.startswith("reset:"):
+            self.close_connection = True
+            return
         with NotesHandler.lock:
             NotesHandler.next_id += 1
             note_id = NotesHandler.next_id
-        note = {"id": note_id, "title": str(payload.get("title", "")), "done": False}
+        note = {"id": note_id, "title": title, "done": False}
         with NotesHandler.lock:
             NotesHandler.notes[note_id] = note
         if note["title"] == "interrupt":
@@ -106,6 +116,8 @@ class NotesHandler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "unknown path"})
             return
         payload = self.read_body()
+        with self.lock:
+            NotesHandler.titles.append(str(payload.get("title", "")))
         self.stall_if_slow(payload)
         with NotesHandler.lock:
             if note_id not in NotesHandler.notes:
@@ -135,6 +147,7 @@ def notes_service(port=0):
     NotesHandler.committed.clear()
     NotesHandler.release.clear()
     NotesHandler.calls.clear()
+    NotesHandler.titles.clear()
     server = ThreadingHTTPServer(("127.0.0.1", port), NotesHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

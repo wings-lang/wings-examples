@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TARGET = ROOT / "target"
 BIN = os.environ.get("WINGS_BIN_DIR")
 COMPILER = Path(BIN).resolve() / "wings" if BIN else shutil.which("wings") or "wings"
-VM = Path(BIN).resolve() / "wings-vm" if BIN else shutil.which("wings-vm") or "wings-vm"
+VM = Path(BIN).resolve() / "wings-runtime" if BIN else shutil.which("wings-runtime") or "wings-runtime"
 
 # Opt-in bounded native sampling of processes that already exceeded a deadline.
 TIMEOUT_SAMPLE = os.environ.get("WINGS_TIMEOUT_SAMPLE") == "1"

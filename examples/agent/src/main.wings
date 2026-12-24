@@ -5,7 +5,7 @@ const MAX_SESSIONS = 64
 actor Registry {
   state directory: map<int, pid<Session>> = #{}
 
-  on open(session_id: int, service: str, budget: int) -> str {
+  pub on open(session_id: int, service: str, budget: int) -> str {
     if session_id <= 0 || session_id > 65535 { return "invalid_id" }
     if budget <= 0 || budget > 86400000 { return "invalid_budget" }
     if directory.contains(session_id) { return "exists" }
@@ -26,5 +26,5 @@ actor Registry {
     }
   }
 
-  on sessions(session_id: int) -> pid<Session>? => directory.get(session_id)
+  pub on sessions(session_id: int) -> pid<Session>? => directory.get(session_id)
 }

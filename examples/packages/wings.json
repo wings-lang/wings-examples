@@ -22,12 +22,15 @@
       "hash": "sha256:d8910bd822304b4de88aa92a7a52b478784be14ef78b9f1bcd497665768dc60b"
     },
     "url": {
-      "url": "https://github.com/wings-lang/wings-url/archive/86b08b1df07a7987fd0115cd92cfe10595a920f5.tar.gz",
-      "hash": "sha256:21c7cedc76605894fc2c851b33a808362d49450eb256f1e9a1fcf4cc51eda63f"
+      "url": "https://github.com/wings-lang/wings-url/archive/cebbee1045e335929f0236c5253d1b0e72fcccf8.tar.gz",
+      "hash": "sha256:c90fb478764c6573c11ed93978a5018d99174b11bd538058b1c611cd15604940"
     },
     "web": {
       "url": "https://github.com/wings-lang/wings-web/archive/e2a3728684636f5c5092923a7971f6183b04e0a4.tar.gz",
       "hash": "sha256:32ebddf49b931579af09b3f4714c9edc34579f0bdf34d30df2940e0d60c7940b"
     }
-  }
+  },
+  "rpc": [
+    "report"
+  ]
 }

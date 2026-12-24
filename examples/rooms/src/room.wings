@@ -6,7 +6,7 @@ pub actor Room {
   state roster: [int] = []
   state touched = false
 
-  on start(owner: pid) {
+  pub on start(owner: pid) {
     owner.monitor(owner_down)
     self.send_after(IDLE_WINDOW, check_idle)
   }
@@ -21,7 +21,7 @@ pub actor Room {
     self.send_after(IDLE_WINDOW, check_idle)
   }
 
-  on join(user_id: int) -> str {
+  pub on join(user_id: int) -> str {
     if user_id <= 0 { return "invalid_id" }
     touched = true
     if users.contains(user_id) { return "present" }
@@ -31,7 +31,7 @@ pub actor Room {
     "joined"
   }
 
-  on leave(user_id: int) -> str {
+  pub on leave(user_id: int) -> str {
     if user_id <= 0 { return "invalid_id" }
     touched = true
     if !users.contains(user_id) { return "absent" }
@@ -40,7 +40,7 @@ pub actor Room {
     "left"
   }
 
-  on members -> [int] {
+  pub on members -> [int] {
     touched = true
     if !roster.is_empty() { return roster }
     var result: [int] = []

@@ -10,8 +10,8 @@
       "hash": "sha256:7daa4c7f36bd2fa296b1066c33ec47b12b659e906add96511b60e97c8dedabba"
     },
     "http": {
-      "url": "https://github.com/wings-lang/wings-http/archive/c0f48bf23971b57ec30b352228f079786c156300.tar.gz",
-      "hash": "sha256:0917a99322e9895ac42da5df234058a0cdf6d7da9222506fe77720fa769b818f"
+      "url": "https://github.com/wings-lang/wings-http/archive/55439ec705e2a680fd96a0a82d53f94197fca176.tar.gz",
+      "hash": "sha256:25022e26f3f8e7ea60c35df36be4c840cf8dc5c070400f723a4a0fba0b6744a1"
     },
     "journal": {
       "url": "https://github.com/wings-lang/wings-journal/archive/d20ee9d3b90392811867043d6d003ba2b382e724.tar.gz",
@@ -22,5 +22,9 @@
     "io.tcp",
     "clock.now_ms",
     "io.journal"
-  ]
+  ],
+  "rpc": [
+    "open"
+  ],
+  "http_route": "sessions:Session:create,read,update,delete,cancel_inflight,status,order,recovery,result"
 }

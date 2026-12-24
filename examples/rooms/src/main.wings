@@ -5,7 +5,7 @@ const MAX_ROOMS = 128
 actor Registry {
   state directory: map<int, pid<Room>> = #{}
 
-  on create(room_id: int) -> str {
+  pub on create(room_id: int) -> str {
     if room_id <= 0 { return "invalid_id" }
     if directory.contains(room_id) { return "exists" }
     if directory.len() >= MAX_ROOMS { return "full" }
@@ -25,5 +25,5 @@ actor Registry {
     }
   }
 
-  on rooms(room_id: int) -> pid<Room>? => directory.get(room_id)
+  pub on rooms(room_id: int) -> pid<Room>? => directory.get(room_id)
 }
