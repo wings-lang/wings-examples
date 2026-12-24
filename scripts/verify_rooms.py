@@ -202,9 +202,13 @@ def check_idle(compiler, vm, parent):
     source = shutil.copytree(aot.ROOT / "examples/rooms", parent / "idle-src")
     registry = source / "src/main.wings"
     registry.write_text(registry.read_text().replace(
-        "actor Registry {", 'actor Registry {\n  on crash -> int { fail("test failure") }'))
+        "actor Registry {", 'actor Registry {\n  pub on crash -> int { fail("test failure") }'))
     room = source / "src/room.wings"
     room.write_text(room.read_text().replace("const IDLE_WINDOW = 5m", "const IDLE_WINDOW = 500ms"))
+    manifest = source / "wings.json"
+    config = json.loads(manifest.read_text())
+    config["rpc"] = ["create", "crash"]
+    manifest.write_text(json.dumps(config, indent=2) + "\n")
     bundle = parent / "idle"
     aot.command([compiler, "build-app", source, "-o", bundle])
     with serve(vm, bundle, 1, "--http-mode", "local", workers=1) as address, \

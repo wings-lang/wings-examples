@@ -66,7 +66,7 @@ pub actor Session(stream: int, service: str, budget: int) {
   state transfers = Transfers(Transfer(decoder(), false, 0), Transfer(decoder(), false, 0))
   state stale = 0
 
-  on start(owner: pid) {
+  pub on start(owner: pid) {
     owner.monitor(owner_down)
     hostcall_async("io.journal", load(config.stream), 5s, then: loaded);
   }
@@ -87,7 +87,7 @@ pub actor Session(stream: int, service: str, budget: int) {
     }
   }
 
-  on create(request_id: int, title: str) -> str {
+  pub on create(request_id: int, title: str) -> str {
     if title.len() > 384 { return "too_large" }
     let event = intent(request_id, "POST", 0, title)
     lanes = reserve(lanes, journal.phase, view, event)
@@ -95,14 +95,14 @@ pub actor Session(stream: int, service: str, budget: int) {
     lanes.result
   }
 
-  on read(request_id: int, note_id: int) -> str {
+  pub on read(request_id: int, note_id: int) -> str {
     let event = intent(request_id, "GET", note_id, "")
     lanes = reserve(lanes, journal.phase, view, event)
     if lanes.result == "inflight" { self.tell(record(event)) }
     lanes.result
   }
 
-  on update(request_id: int, note_id: int, title: str) -> str {
+  pub on update(request_id: int, note_id: int, title: str) -> str {
     if title.len() > 384 { return "too_large" }
     let event = intent(request_id, "PUT", note_id, title)
     lanes = reserve(lanes, journal.phase, view, event)
@@ -110,7 +110,7 @@ pub actor Session(stream: int, service: str, budget: int) {
     lanes.result
   }
 
-  on delete(request_id: int, note_id: int) -> str {
+  pub on delete(request_id: int, note_id: int) -> str {
     let event = intent(request_id, "DELETE", note_id, "")
     lanes = reserve(lanes, journal.phase, view, event)
     if lanes.result == "inflight" { self.tell(record(event)) }
@@ -152,7 +152,7 @@ pub actor Session(stream: int, service: str, budget: int) {
               self.tell(record(finish(key, "failed")))
             } else {
               let deadline = hostcall("clock.now_ms", b"", 1s).i64_at(0) + config.budget
-              let handle = hostcall_async("io.tcp", packet, config.budget, then: http_done)
+              let handle = hostcall_async("io.tcp", packet, duration::from_ms(config.budget), then: http_done)
               if first {
                 transfers.first = Transfer(decoder(), false, deadline)
                 lane_a = handle
@@ -170,7 +170,7 @@ pub actor Session(stream: int, service: str, budget: int) {
     }
   }
 
-  on cancel_inflight -> str {
+  pub on cancel_inflight -> str {
     if lanes.first.len() == 0 && lanes.second.len() == 0 { return "idle" }
     if lanes.first.len() != 0 {
       lanes.first = lanes.first.set("cancel", json::bool(true))
@@ -212,7 +212,7 @@ pub actor Session(stream: int, service: str, budget: int) {
           } else if remaining <= 0 || remaining > config.budget {
             event = finish(key, "timed_out")
           } else {
-            let next = hostcall_async("io.tcp", read_more(lane), remaining, then: http_done)
+            let next = hostcall_async("io.tcp", read_more(lane), duration::from_ms(remaining), then: http_done)
             if lane == 0 { transfers.first.buffered = response.next; lane_a = next }
             else { transfers.second.buffered = response.next; lane_b = next }
             return
@@ -231,9 +231,9 @@ pub actor Session(stream: int, service: str, budget: int) {
     self.tell(record(event))
   }
 
-  on recovery -> str => journal.phase
+  pub on recovery -> str => journal.phase
 
-  on result(request_id: int) -> Receipt {
+  pub on result(request_id: int) -> Receipt {
     if journal.phase != "ready" { return Receipt(journal.phase, 0, 0) }
     if request_id > 0 && (number(lanes.first, "key") == request_id || number(lanes.second, "key") == request_id) {
       return Receipt("pending", 0, 0)
@@ -241,7 +241,7 @@ pub actor Session(stream: int, service: str, budget: int) {
     receipt(view, request_id)
   }
 
-  on status -> SessionStatus => SessionStatus {
+  pub on status -> SessionStatus => SessionStatus {
     busy: (if lanes.first.len() != 0 { 1 } else { 0 }) + (if lanes.second.len() != 0 { 1 } else { 0 }),
     completed: number(view, "completed"),
     timed_out: number(view, "timed_out"),
@@ -252,5 +252,5 @@ pub actor Session(stream: int, service: str, budget: int) {
     last_note: number(view, "last_note"),
   }
 
-  on order -> str => text(view, "order")
+  pub on order -> str => text(view, "order")
 }
