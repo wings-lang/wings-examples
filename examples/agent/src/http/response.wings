@@ -1,0 +1,176 @@
+pub struct Chunks { body: bytes, count: int, needed: int, limit: int }
+
+pub struct Decoder {
+  tail: bytes, scan: int, wire: int, code: int, keep: bool,
+  length: int, chunk: Chunks,
+}
+
+pub struct Response { status: int, body: bytes, reusable: bool, next: Decoder }
+
+pub fn decoder() -> Decoder => Decoder(b"", 0, 0, 0, false, -1, Chunks(b"", 0, -1, 0))
+
+fn invalid() -> Response => Response(-1, b"", false, decoder())
+
+fn partial(next: Decoder, eof: bool) -> Response {
+  if eof { invalid() } else { Response(0, b"", false, next) }
+}
+
+fn line_end(raw: bytes, start: int, limit: int) -> int {
+  var cursor = start
+  while cursor < raw.len() && cursor < limit {
+    let digit = raw.at(cursor)
+    if digit == 13 {
+      if cursor + 1 == raw.len() { return -1 }
+      if raw.at(cursor + 1) != 10 { return -2 }
+      return cursor
+    }
+    if (digit < 32 && digit != 9) || digit == 127 { return -2 }
+    cursor += 1
+  }
+  if cursor >= limit { -2 } else { -1 }
+}
+
+fn same(raw: bytes, start: int, end: int, word: bytes) -> bool {
+  if end - start != word.len() { return false }
+  for offset in 0..word.len() {
+    let digit = raw.at(start + offset)
+    let lower = if digit >= 65 && digit <= 90 { digit + 32 } else { digit }
+    if lower != word.at(offset) { return false }
+  }
+  true
+}
+
+fn number(raw: bytes, start: int, end: int, base: int) -> int {
+  if start == end { return -1 }
+  var value = 0
+  for index in start..end {
+    let digit = raw.at(index)
+    let code = if digit >= 48 && digit <= 57 { digit - 48 } else if (digit | 32) >= 97 && (digit | 32) <= 102 { (digit | 32) - 87 } else { -1 }
+    if code < 0 || code >= base { return -1 }
+    value = value * base + code
+    if value > 49152 { return -1 }
+  }
+  value
+}
+
+fn chunks(previous: Decoder, raw: bytes, start: int, eof: bool) -> Response {
+  var cursor = start
+  var scan = previous.scan
+  var body = previous.chunk.body
+  var count = previous.chunk.count
+  var size = previous.chunk.needed
+  var limit = previous.chunk.limit
+  while true {
+    if size < 0 {
+      let end = line_end(raw, cursor + scan, cursor + 256)
+      if end == -1 { break }
+      if end < 0 { return invalid() }
+      var mark = cursor
+      while mark < end && raw.at(mark) != 59 { mark += 1 }
+      size = number(raw, cursor, mark, 16)
+      if size < 0 || size + body.len() > 49152 || (size > 0 && count >= 256) { return invalid() }
+      cursor = end + 2
+      scan = 0
+      if size == 0 { limit = previous.wire - raw.len() + cursor + 8192 }
+    }
+    if size == 0 {
+      let trailer = line_end(raw, cursor + scan, limit - previous.wire + raw.len() - 1)
+      if trailer == -1 { break }
+      if trailer < 0 { return invalid() }
+      if trailer == cursor {
+        if cursor + 2 != raw.len() { return invalid() }
+        return Response(previous.code, body, previous.keep && !eof, decoder())
+      }
+      cursor = trailer + 2
+      scan = 0
+      continue
+    }
+    let next = cursor + size
+    if raw.len() < next + 2 { break }
+    if raw.at(next) != 13 || raw.at(next + 1) != 10 { return invalid() }
+    body = body + raw[cursor..cursor + size]
+    cursor = next + 2
+    count += 1
+    size = -1
+  }
+  let tail = raw[cursor..]
+  let resume = if size <= 0 && tail.len() > 0 { tail.len() - 1 } else { 0 }
+  partial(Decoder { tail: tail, scan: resume, chunk: Chunks(body, count, size, limit), ..previous }, eof)
+}
+
+fn fixed(current: Decoder, body: bytes, eof: bool) -> Response {
+  if body.len() > 49152 || (current.length >= 0 && body.len() > current.length) { return invalid() }
+  if current.length < 0 && !eof || body.len() < current.length {
+    return partial(Decoder { tail: body, ..current }, eof)
+  }
+  Response(current.code, body, current.keep && !eof && current.length >= 0, decoder())
+}
+
+fn headers(raw: bytes, head: bool) -> Response {
+  let line = line_end(raw, 0, 8191)
+  if line < 12 || !same(raw, 0, 7, b"http/1.") || raw.at(8) != 32 || (line > 12 && raw.at(12) != 32) { return invalid() }
+  let status = number(raw, 9, 12, 10)
+  if status < 200 || status > 599 || (raw.at(7) != 48 && raw.at(7) != 49) { return invalid() }
+  var keep = raw.at(7) == 49
+  var cursor = line + 2
+  var length = -1
+  var chunked = false
+  while true {
+    let end = line_end(raw, cursor, 8191)
+    if end < 0 { return invalid() }
+    if end == cursor {
+      cursor += 2
+      break
+    }
+    var colon = cursor
+    while colon < end && raw.at(colon) != 58 {
+      if raw.at(colon) <= 32 || raw.at(colon) > 126 { return invalid() }
+      colon += 1
+    }
+    if colon == cursor || colon == end { return invalid() }
+    var start = colon + 1
+    while start < end && (raw.at(start) == 32 || raw.at(start) == 9) { start += 1 }
+    var last = end
+    while last > start && (raw.at(last - 1) == 32 || raw.at(last - 1) == 9) { last -= 1 }
+    if same(raw, cursor, colon, b"content-length") {
+      if length >= 0 || chunked { return invalid() }
+      length = number(raw, start, last, 10)
+      if length < 0 { return invalid() }
+    } else if same(raw, cursor, colon, b"transfer-encoding") {
+      if chunked || length >= 0 || !same(raw, start, last, b"chunked") { return invalid() }
+      chunked = true
+    } else if same(raw, cursor, colon, b"connection") {
+      if !same(raw, start, last, b"keep-alive") { keep = false }
+    }
+    cursor = end + 2
+  }
+  let available = raw.len() - cursor
+  if head || status == 204 || status == 304 {
+    if available != 0 { return invalid() }
+    return Response(status, b"", keep, decoder())
+  }
+  let current = Decoder(b"", 0, raw.len(), status, keep, if chunked { -2 } else { length }, Chunks(b"", 0, -1, 0))
+  if chunked { return chunks(current, raw, cursor, false) }
+  fixed(current, raw[cursor..cursor + available], false)
+}
+
+pub fn receive(previous: Decoder, fragment: bytes, head: bool) -> Response {
+  let wire = previous.wire + fragment.len()
+  if wire > 65536 { return invalid() }
+  let raw = if previous.tail.len() == 0 { fragment } else { previous.tail + fragment }
+  let eof = fragment.len() == 0
+  let current = Decoder { wire: wire, ..previous }
+  if current.code != 0 {
+    if current.length == -2 { return chunks(current, raw, 0, eof) }
+    return fixed(current, raw, eof)
+  }
+  var scan = current.scan
+  while scan + 4 <= raw.len() && scan + 4 <= 8192 {
+    if raw.at(scan) == 13 && raw.at(scan+1) == 10 && raw.at(scan+2) == 13 && raw.at(scan+3) == 10 {
+      return headers(raw, head)
+    }
+    scan += 1
+  }
+  if raw.len() >= 8192 { return invalid() }
+  partial(Decoder { tail: raw, scan: scan, ..current }, eof)
+}

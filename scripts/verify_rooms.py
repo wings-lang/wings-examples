@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+from threading import Barrier
 import time
 
 import aot_support as aot
@@ -55,13 +56,15 @@ def get(client, path, status=200):
     return body
 
 
-def post(client, path, args, status=200):
+def post(client, path, args, status=200, *, stage=None):
     client.request("POST", path, json.dumps(args), {"Content-Type": "application/json"})
     response = client.getresponse()
     body = json.loads(response.read())
     allowed = status if isinstance(status, tuple) else (status,)
     if response.status not in allowed or (response.status != 200 and "error" not in body):
         raise AssertionError(f"{path} {args}: expected HTTP {status}, got {response.status}: {body}")
+    if stage is not None and (body.get("stage") != stage or body.get("error") != "resource_exhausted at Process account"):
+        raise AssertionError(f"{path}: expected {stage} pressure, got {body}")
     return body.get("reply") if response.status == 200 else body["error"]
 
 
@@ -92,11 +95,11 @@ def expect(client, path, args, expected):
 def check_rooms(address):
     deadline = time.monotonic() + 20
     with closing(HTTPConnection(address, timeout=3)) as client:
-        expect(client, "/create", [0], "invalid_id")
-        expect(client, "/create", [1], "created")
-        expect(client, "/create", [2], "created")
+        expect(client, "/create", [0, 32], "invalid_id")
+        expect(client, "/create", [1, 32], "created")
+        expect(client, "/create", [2, 32], "created")
         expect(client, "/rooms/1/join", [7], "joined")
-        expect(client, "/create", [1], "exists")
+        expect(client, "/create", [1, 32], "exists")
         expect(client, "/rooms/1/join", [7], "present")
         expect(client, "/rooms/1/members", [], [7])
         expect(client, "/rooms/2/members", [], [])
@@ -125,18 +128,18 @@ def check_rooms(address):
         for room in range(3, 129):
             if time.monotonic() > deadline:
                 raise TimeoutError("Rooms creation deadline exceeded")
-            expect(client, "/create", [room], "created")
-        expect(client, "/create", [129], "full")
+            expect(client, "/create", [room, 32], "created")
+        expect(client, "/create", [129, 32], "full")
         expect(client, "/rooms/2/members", [], [])
 
 
 def check_reconnect(address):
     with closing(HTTPConnection(address, timeout=3)) as first:
-        expect(first, "/create", [42], "created")
-        expect(first, "/create", [43], "created")
+        expect(first, "/create", [42, 32], "created")
+        expect(first, "/create", [43, 32], "created")
         expect(first, "/rooms/42/join", [17], "joined")
     with closing(HTTPConnection(address, timeout=3)) as second:
-        expect(second, "/create", [42], "exists")
+        expect(second, "/create", [42, 32], "exists")
         expect(second, "/rooms/42/join", [17], "present")
         expect(second, "/rooms/42/members", [], [17])
         expect(second, "/rooms/43/members", [], [])
@@ -145,16 +148,56 @@ def check_reconnect(address):
 def check_concurrent(address):
     def join(room):
         with closing(HTTPConnection(address, timeout=3)) as client:
-            expect(client, "/create", [room], "created")
+            expect(client, "/create", [room, 32], "created")
             expect(client, f"/rooms/{room}/join", [room * 10], "joined")
             expect(client, f"/rooms/{room}/members", [], [room * 10])
             expect(client, "/rooms/1/join", [room], "joined")
 
     with closing(HTTPConnection(address, timeout=3)) as client:
-        expect(client, "/create", [1], "created")
+        expect(client, "/create", [1, 32], "created")
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(join, range(2, 10)))
         expect(client, "/rooms/1/members", [], range(2, 10))
+
+
+def check_last_seat(address):
+    contenders = range(2, 10)
+
+    def race(path, arguments):
+        barrier = Barrier(len(contenders), timeout=5)
+
+        def submit(user):
+            with closing(HTTPConnection(address, timeout=3)) as client:
+                client.connect()
+                barrier.wait()
+                return post(client, path, arguments(user))["string"]
+
+        with ThreadPoolExecutor(max_workers=len(contenders)) as pool:
+            return list(pool.map(submit, contenders))
+
+    with closing(HTTPConnection(address, timeout=3)) as client:
+        before = get(client, "/metrics")["live_actors"]
+        for capacity in (-1, 0, 33):
+            expect(client, "/create", [50, capacity], "invalid_capacity")
+        created = race("/create", lambda user: [50, 2])
+        if sorted(created) != ["created"] + ["exists"] * (len(contenders) - 1):
+            raise AssertionError(f"multiple owners: {created}")
+        if get(client, "/metrics")["live_actors"] != before + 1:
+            raise AssertionError("expected exactly one new room")
+        expect(client, "/create", [50, 32], "exists")
+        expect(client, "/rooms/50/join", [1], "joined")
+        joined = race("/rooms/50/join", lambda user: [user])
+        if sorted(joined) != ["full"] * (len(contenders) - 1) + ["joined"]:
+            raise AssertionError(f"last seat: {joined}")
+        winner = contenders[joined.index("joined")]
+        expect(client, "/rooms/50/members", [], [1, winner])
+        expect(client, "/rooms/50/join", [winner], "present")
+        expect(client, "/create", [51, 1], "created")
+        expect(client, "/rooms/51/join", [10], "joined")
+        expect(client, "/rooms/51/join", [11], "full")
+        expect(client, "/rooms/50/leave", [winner], "left")
+        expect(client, "/rooms/50/join", [10], "joined")
+        expect(client, "/rooms/50/members", [], [1, 10])
 
 
 def check_pipeline(address, *, keyed=False):
@@ -166,7 +209,7 @@ def check_pipeline(address, *, keyed=False):
                     ("/rooms/2/members", "[]x", 400), ("/rooms/2/members", " {} ", 200),
                     ("/rooms/2/members", "", 200), ("/rooms/2/members", '{"args":[]}', 200)]
         if keyed:
-            requests.extend([("/", '{"message":"create","args":[11]}', 200),
+            requests.extend([("/", '{"message":"create","args":[11,32]}', 200),
                              ("/rooms/11/join", "[5]", 200), ("/rooms/2/members", "[]", 200),
                              ("/rooms/11/members", "[]", 200)])
         client.sendall("".join(
@@ -186,16 +229,71 @@ def check_pipeline(address, *, keyed=False):
 def check_partitions(vm, bundle, mode):
     with serve(vm, bundle, 16, "--http-mode", mode, "--entry-instances", "2",
                "--http-partition", "first-int") as address:
+        check_last_seat(address)
         check_reconnect(address)
         check_concurrent(address)
         with closing(HTTPConnection(address, timeout=3)) as client:
             expect(client, "/rooms/2/leave", [20], "left")
-            post(client, "/create", ["2"], 400)
+            post(client, "/create", ["2", 32], 400)
             post(client, "/", {"message": "rooms", "args": [1]}, 404)
         check_pipeline(address, keyed=True)
         with closing(HTTPConnection(address, timeout=3)) as peer:
-            expect(peer, "/create", [11], "exists")
+            expect(peer, "/create", [11, 32], "exists")
             expect(peer, "/rooms/11/members", [], [5])
+
+
+def check_pressure(compiler, vm, parent):
+    source = shutil.copytree(aot.ROOT / "examples/rooms", parent / "pressure-src")
+    module = source / "src/main.wings"
+    probe = """actor Registry {
+  pub on release {}
+  pub on occupy(room_id: int) -> str {
+    if let room = directory.get(room_id) {
+      room.send_after(500ms, release)
+      return "occupied"
+    }
+    "missing"
+  }
+"""
+    room = (source / "src/room.wings").read_text().replace("actor Room {", """actor Room {
+  state registry: pid<Registry>? = null
+  pub on release {}
+  pub on occupy -> str {
+    if let entry = registry {
+      entry.send_after(500ms, release)
+      return "occupied"
+    }
+    "missing"
+  }
+""").replace("owner: pid,", "owner: pid<Registry>,").replace("limit = capacity", "registry = owner\n    limit = capacity")
+    module.write_text(module.read_text().replace('pub import "./room" { Room, MAX_MEMBERS }', room)
+                      .replace("actor Registry {", probe))
+    manifest = source / "wings.json"
+    config = json.loads(manifest.read_text())
+    config["rpc"].append("occupy")
+    config["http_route"] += ",occupy"
+    manifest.write_text(json.dumps(config))
+    bundle = parent / "pressure"
+    aot.command([compiler, "build-app", source, "-o", bundle])
+    for count in (1, 2):
+        partitions = [] if count == 1 else ["--entry-instances", "2", "--http-partition", "first-int"]
+        with serve(vm, bundle, 16, "--route-messages", "3", "--messages", str(4 - count),
+                   *partitions, route=None) as address, closing(HTTPConnection(address, timeout=3)) as client:
+            for key in (1, 2):
+                expect(client, "/create", [key, 1], "created")
+                expect(client, f"/rooms/{key}/members", [], [])
+            for stage, path, args in (("target", "/occupy", [1]), ("entry", "/rooms/1/occupy", [])):
+                expect(client, path, args, "occupied")
+                post(client, "/rooms/1/members", [], 503, stage=stage)
+                post(client, "/rooms/1/join", [7], 503, stage=stage)
+                if count == 2 or stage == "target":
+                    expect(client, "/rooms/2/members", [], [])
+                else:
+                    post(client, "/rooms/2/members", [], 503, stage=stage)
+                wait_for(f"{stage} quota refund", lambda: get(client, "/metrics")["timers_pending"] == 2)
+                expect(client, "/rooms/1/members", [], [])
+            expect(client, "/rooms/1/join", [7], "joined")
+            expect(client, "/rooms/1/join", [8], "full")
 
 
 def check_idle(compiler, vm, parent):
@@ -213,15 +311,15 @@ def check_idle(compiler, vm, parent):
     aot.command([compiler, "build-app", source, "-o", bundle])
     with serve(vm, bundle, 1, "--http-mode", "local", workers=1) as address, \
             closing(HTTPConnection(address, timeout=3)) as client:
-        expect(client, "/create", [1], "created")
+        expect(client, "/create", [1, 32], "created")
         time.sleep(0.8)
         wait_for("local idle cleanup", lambda: post(client, "/rooms/1/members", [], (404, 503)) == "not_found")
         post(client, "/crash", [], 500)
         wait_for("local entry replacement", lambda: ready(client))
-        expect(client, "/create", [1], "created")
+        expect(client, "/create", [1, 32], "created")
     with serve(vm, bundle, 16, "--actors", "3") as address, closing(HTTPConnection(address, timeout=3)) as client:
         for key in (1, 2):
-            expect(client, "/create", [key], "created")
+            expect(client, "/create", [key, 32], "created")
             expect(client, f"/rooms/{key}/join", [key], "joined")
 
         def idle_retired():
@@ -230,7 +328,7 @@ def check_idle(compiler, vm, parent):
 
         wait_for("idle actor retirement", idle_retired)
         wait_for("directory cleanup", lambda: post(client, "/rooms/1/members", [], (404, 503)) == "not_found")
-        expect(client, "/create", [1], "created")
+        expect(client, "/create", [1, 32], "created")
         expect(client, "/rooms/1/members", [], [])
         expect(client, "/rooms/2/members", [], [2])
         if get(client, "/metrics")["fault_reports_recorded"] != 0:
@@ -243,7 +341,7 @@ def check_idle(compiler, vm, parent):
 
         wait_for("old registry's room and timer cleanup", registry_only)
         post(client, "/rooms/2/members", [], 404)
-        expect(client, "/create", [2], "created")
+        expect(client, "/create", [2, 32], "created")
         expect(client, "/rooms/2/members", [], [])
 
 
@@ -263,17 +361,20 @@ def verify(compiler, vm, bundle):
         check_rooms(address)
         check_pipeline(address)
     with serve(vm, bundle, 16, "--http-mode", "local", workers=1) as address:
+        check_last_seat(address)
         check_reconnect(address)
         check_concurrent(address)
     with serve(vm, bundle, 16, "--reactors", "1") as address:
+        check_last_seat(address)
         check_reconnect(address)
         check_concurrent(address)
     with serve(vm, bundle, 16, route="rooms:Room:members,join") as address, \
             closing(HTTPConnection(address, timeout=3)) as client:
-        expect(client, "/create", [1], "created")
+        expect(client, "/create", [1, 32], "created")
         expect(client, "/rooms/1/join", [7], "joined")
         post(client, "/rooms/1/leave", [7], 404)
         expect(client, "/rooms/1/members", [], [7])
+    check_pressure(compiler, vm, bundle.parent)
     check_idle(compiler, vm, bundle.parent)
     print("Rooms HTTP routing, capacity, concurrency, reconnect and idle retirement passed")
 

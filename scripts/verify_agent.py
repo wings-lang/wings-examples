@@ -8,19 +8,24 @@ the progress of a sibling session, restart recovery and request deduplication.
 
 import argparse
 from contextlib import closing, contextmanager
+import hashlib
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import shutil
+import socket
+import tarfile
 import tempfile
 import threading
 import time
 from pathlib import Path
 
 import aot_support as aot
+import diagnose
 from verify_rooms import expect, get, post, serve, wait_for
 
 SLOW_DELAY = 1.2
-ROUTE = "sessions:Session:create,read,update,delete,cancel_inflight,status,order,recovery,result"
+ROUTE = "sessions:Session:create,read,update,delete,cancel_inflight,status,order,recovery,result,close,wait_ready"
 
 
 class NotesHandler(BaseHTTPRequestHandler):
@@ -34,6 +39,12 @@ class NotesHandler(BaseHTTPRequestHandler):
     release = threading.Event()
     calls = []
     titles = []
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
 
     def parse_request(self):
         if not super().parse_request():
@@ -166,7 +177,16 @@ def status(client, session):
 
 def open_session(client, session, service, budget=2500, phase="ready"):
     expect(client, "/open", [session, service, budget], "opened")
-    wait_for(f"session {session} recovery", lambda: post(client, f"/sessions/{session}/recovery", []) == {"string": phase})
+    result = post(client, f"/sessions/{session}/wait_ready", [])
+    if result != int(phase == "ready"):
+        raise AssertionError(f"session {session} readiness: {result}")
+    expect(client, f"/sessions/{session}/recovery", [], phase)
+
+
+def close_session(client, session):
+    expect(client, f"/sessions/{session}/close", [], "closing")
+    wait_for(f"session {session} removal", lambda: post(
+        client, f"/sessions/{session}/recovery", [], (200, 404, 503)) == "not_found")
 
 
 def wait_completed(client, session, count, timeout=8):
@@ -185,6 +205,7 @@ def check_out_of_order(client):
     expect(client, "/sessions/1/create", [1, "different"], "conflict")
     expect(client, "/sessions/1/create", [2, "slow:overflow"], "inflight")
     expect(client, "/sessions/1/create", [3, "overflow"], "busy")
+    expect(client, "/sessions/1/close", [], "busy")
     expect(client, "/sessions/1/cancel_inflight", [], "cancelling")
     wait_for("both cancellations", lambda: status(client, 1)["cancelled"] == 2)
     expect(client, "/sessions/1/create", [3, "slow:alpha"], "inflight")
@@ -290,6 +311,12 @@ def check_recovery(client, service, snapshots, original, calls):
         raise AssertionError("interrupted operation retained a lane or fabricated a result")
     expect(client, "/sessions/1/create", [3, "slow:alpha"], "completed")
     expect(client, "/sessions/2/create", [1, "gamma"], "completed")
+    saved_receipt = post(client, "/sessions/2/result", [1])
+    close_session(client, 2)
+    open_session(client, 2, service)
+    expect(client, "/sessions/2/create", [1, "gamma"], "completed")
+    if post(client, "/sessions/2/result", [1]) != saved_receipt:
+        raise AssertionError("reopening a session changed its receipt")
     expect(client, "/sessions/2/create", [1, "changed"], "conflict")
     expect(client, "/sessions/2/delete", [1, original["note_id"]], "conflict")
     expect(client, "/sessions/2/read", [2, original["note_id"]], "completed")
@@ -308,9 +335,76 @@ def check_recovery(client, service, snapshots, original, calls):
         raise AssertionError("fresh work after restart did not execute exactly once")
 
 
+def check_http_sources():
+    root = aot.ROOT / "examples/agent"
+    digest = "25022e26f3f8e7ea60c35df36be4c840cf8dc5c070400f723a4a0fba0b6744a1"
+    archive = root / "vendor/sha256" / f"{digest}.tar.gz"
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+        raise AssertionError("wings-http archive hash mismatch")
+    with tarfile.open(archive) as package:
+        for name in ("protocol.wings", "response.wings"):
+            member = f"wings-http-55439ec705e2a680fd96a0a82d53f94197fca176/src/{name}"
+            if (root / "src/http" / name).read_bytes() != package.extractfile(member).read():
+                raise AssertionError(f"vendored HTTP source differs from archive: {name}")
+
+
+def check_migration(compiler, vm, current, service, store):
+    source = shutil.copytree(aot.ROOT / "examples/agent", current.parent / "schema-fixture")
+    history = source / "src/history.wings"
+    before, marker, after = history.read_text().partition('  if let schema = record.snapshot.get("schema")')
+    if not marker:
+        raise AssertionError("missing snapshot migration")
+    legacy = current.parent / "legacy"
+    future = current.parent / "future"
+    history.write_text(before + '  var view = record.snapshot\n  for offset' + after.split('  for offset', 1)[1])
+    aot.command([compiler, "build-app", source, "--frozen", "-o", legacy])
+    history.write_text(before + marker + after.replace('"schema", json::int(1)', '"schema", json::int(2)'))
+    aot.command([compiler, "build-app", source, "--frozen", "-o", future])
+    options = (64, "--host-io", "io.tcp,clock.now_ms", "--journal-dir", store)
+    calls = len(NotesHandler.calls)
+    for bundle, session, keys in ((legacy, 7, range(1, 4)), (future, 8, range(1, 4)), (current, 7, range(4, 6))):
+        with serve(vm, bundle, *options, route=ROUTE) as address, closing(HTTPConnection(address, timeout=6)) as client:
+            open_session(client, session, service)
+            if bundle == current:
+                expect(client, "/sessions/7/create", [1, "old-1"], "completed")
+                open_session(client, 8, service, phase="unavailable")
+                expect(client, "/sessions/8/create", [9, "blocked"], "unavailable")
+            for key in keys:
+                expect(client, f"/sessions/{session}/create", [key, f"old-{key}"], "inflight")
+                wait_completed(client, session, key)
+            close_session(client, session)
+    with serve(vm, legacy, *options, route=ROUTE) as address, closing(HTTPConnection(address, timeout=6)) as client:
+        open_session(client, 7, service)
+        for key in (1, 5):
+            expect(client, "/sessions/7/create", [key, f"old-{key}"], "completed")
+    if len(NotesHandler.calls) != calls + 8:
+        raise AssertionError("snapshot upgrade or rollback repeated a write")
+
+
+def check_https(client):
+    origin = f"http://{client.host}:{client.port}"
+    before = diagnose.snapshot(origin)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(4)
+        open_session(client, 9, f"https://127.0.0.1:{listener.getsockname()[1]}")
+        expect(client, "/sessions/9/create", [1, "secret"], "inflight")
+        with closing(listener.accept()[0]) as peer:
+            peer.settimeout(3)
+            if peer.recv(1) != b"\x16":
+                raise AssertionError("HTTPS did not start with a TLS handshake")
+            during = diagnose.snapshot(origin)
+            if diagnose.compare(before, during)["host_io_inflight"][1] < 1:
+                raise AssertionError("missing in-flight TLS handshake")
+        wait_for("TLS failure", lambda: status(client, 9)["failed"] == 1)
+        expect(client, "/sessions/9/create", [1, "secret"], "failed")
+        wait_for("host I/O drain", lambda: diagnose.snapshot(origin)["host_io_inflight"] == 0)
+
+
 def verify(compiler, vm, bundle):
+    check_http_sources()
     aot.command([compiler, "build-app", aot.ROOT / "examples/agent", "--frozen", "-o", bundle])
     with tempfile.TemporaryDirectory(prefix="wings-journal-") as store, notes_service() as service:
+        check_migration(compiler, vm, bundle, service, store)
         options = (vm, bundle, 64, "--host-io", "io.tcp,clock.now_ms", "--journal-dir", store)
         with serve(*options, route=ROUTE, kill_on_exit=True) as address:
             with closing(HTTPConnection(address, timeout=5)) as client:
@@ -321,6 +415,7 @@ def verify(compiler, vm, bundle):
                 check_timeout(client)
                 check_cancellation(client)
                 check_routing(client)
+                check_https(client)
                 original = post(client, "/sessions/2/result", [1])
                 if original["note_id"] <= 0 or original["status"] != 201:
                     raise AssertionError(f"missing creation receipt: {original}")

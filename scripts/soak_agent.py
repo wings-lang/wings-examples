@@ -2,8 +2,8 @@
 
 Drives mixed note CRUD traffic across many sessions, including deduplication,
 conflicts, timeouts, cancellation and injected upstream failures. Then kills
-the runtime after an upstream commit, verifies journal recovery and exact-once
-retry, and checks that a corrupt journal affects only its own session.
+the runtime after an upstream commit, verifies recovery without replaying
+uncertain writes, and checks that a corrupt journal affects only its own session.
 """
 
 import argparse
@@ -20,46 +20,13 @@ import threading
 import time
 
 import aot_support as aot
-from verify_agent import NotesHandler, ROUTE, notes_service, open_session, status, wait_completed
+from soak_stats import Stats, sample_metrics
+from verify_agent import NotesHandler, ROUTE, close_session, notes_service, open_session, wait_completed
 from verify_rooms import expect, get, post, serve, wait_for
 
 MAX_REQUESTS = 32
 MAX_SESSIONS = 64
-
-
-def percentile(samples, fraction):
-    if not samples:
-        return None
-    ordered = sorted(samples)
-    index = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * fraction))))
-    return round(ordered[index], 3)
-
-
-class Stats:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.operations = 0
-        self.latencies = []
-        self.checks = 0
-
-    def record(self, elapsed, checks=0):
-        with self.lock:
-            self.operations += 1
-            self.checks += checks
-            self.latencies.append(elapsed * 1000)
-
-    def summary(self):
-        with self.lock:
-            return {
-                "operations": self.operations,
-                "dedup_conflict_checks": self.checks,
-                "latency_ms": {
-                    "p50": percentile(self.latencies, 0.50),
-                    "p95": percentile(self.latencies, 0.95),
-                    "p99": percentile(self.latencies, 0.99),
-                    "max": round(max(self.latencies), 3) if self.latencies else None,
-                },
-            }
+MAX_STREAM = 65535
 
 
 class SessionModel:
@@ -92,31 +59,13 @@ class Pacer:
             if self.operations >= self.max_operations or time.monotonic() >= self.deadline:
                 return False
             slot = self.start + self.operations / self.rate
+            if slot >= self.deadline:
+                return False
             self.operations += 1
         delay = slot - time.monotonic()
         if delay > 0:
             time.sleep(delay)
         return time.monotonic() < self.deadline
-
-
-class MetricsSampler(threading.Thread):
-    def __init__(self, address, interval=0.25):
-        super().__init__(daemon=True)
-        self.address = address
-        self.interval = interval
-        self.stop = threading.Event()
-        self.samples = []
-        self.error = None
-
-    def run(self):
-        with closing(HTTPConnection(self.address, timeout=3)) as client:
-            while not self.stop.is_set():
-                try:
-                    self.samples.append(get(client, "/metrics"))
-                except Exception as error:  # noqa: BLE001 - surfaced after join
-                    self.error = error
-                    return
-                self.stop.wait(self.interval)
 
 
 def wait_outcome(client, sid, request_id, timeout=10):
@@ -264,10 +213,7 @@ def verify_session_status(client, model):
         raise AssertionError(f"session {model.sid} status mismatch: {snapshot} != {expected}")
 
 
-def business_workload(address, models, *, seconds, rate, clients, seed, stats):
-    requested = max(1, round(seconds * rate))
-    max_operations = min(requested, len(models) * MAX_REQUESTS)
-    pacer = Pacer(seconds, rate, max_operations)
+def business_workload(address, models, *, pacer, clients, seed, stats):
     available = queue.Queue()
     for model in models:
         available.put(model)
@@ -277,59 +223,89 @@ def business_workload(address, models, *, seconds, rate, clients, seed, stats):
         client = HTTPConnection(address, timeout=5)
         operations = 0
         try:
-            while pacer.acquire():
+            while True:
                 try:
                     model = available.get_nowait()
                 except queue.Empty:
                     break
-                try:
-                    if model.next_id <= MAX_REQUESTS:
-                        perform_operation(client, model, rng, stats)
-                        operations += 1
-                finally:
-                    if model.next_id <= MAX_REQUESTS:
-                        available.put(model)
+                if not pacer.acquire():
+                    break
+                perform_operation(client, model, rng, stats)
+                operations += 1
+                if model.next_id <= MAX_REQUESTS:
+                    available.put(model)
                 if operations and operations % 25 == 0:
                     client.close()
                     client = HTTPConnection(address, timeout=5)
         finally:
             client.close()
 
-    with ThreadPoolExecutor(max_workers=clients) as pool:
-        list(pool.map(worker, range(clients)))
+    workers = min(clients, len(models))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(worker, range(workers)))
+
+
+def rotate_sessions(client, models, service):
+    for model in models:
+        close_session(client, model.sid)
+    previous = models[-1]
+    open_session(client, previous.sid, service)
+    verify_session_status(client, previous)
+    with NotesHandler.lock:
+        before = len(NotesHandler.calls)
+    check_dedup_and_conflict(client, previous, 1)
+    expect(client, f"/sessions/{previous.sid}/create", [MAX_REQUESTS + 1, "overflow"], "full")
+    close_session(client, previous.sid)
+    with NotesHandler.lock:
+        if len(NotesHandler.calls) != before:
+            raise AssertionError("recovered requests reached the upstream service")
+        NotesHandler.calls.clear()
+        NotesHandler.titles.clear()
+        NotesHandler.notes.clear()
+    metrics = get(client, "/metrics")
+    if metrics["live_actors"] != 1 or metrics["requests_active"] or metrics["queued_messages"]:
+        raise AssertionError(f"session rotation did not drain: {metrics}")
+
+
+def session_round(client, first, count, service):
+    models = [SessionModel(sid, timeout_session=(sid == first)) for sid in range(first, first + count)]
+    for model in models:
+        open_session(client, model.sid, service, budget=600 if model.timeout_session else 2500)
+    return models
 
 
 def soak_business(compiler, vm, bundle, parent, arguments):
-    requested = max(1, round(arguments.seconds * arguments.rate))
-    sessions = max(arguments.sessions, math.ceil(requested / MAX_REQUESTS))
-    if sessions > MAX_SESSIONS:
-        raise ValueError(
-            f"{requested} operations need {sessions} sessions (limit {MAX_SESSIONS}); "
-            "lower --seconds/--rate or raise --sessions up to 64"
-        )
-    models = [SessionModel(sid, timeout_session=(sid == 1)) for sid in range(1, sessions + 1)]
+    sessions = arguments.sessions
+    if not 1 <= sessions <= MAX_SESSIONS or arguments.clients < 1:
+        raise ValueError("--sessions must be 1..64 and --clients must be positive")
+    if not (arguments.seconds > 0 and arguments.rate > 0 and math.isfinite(arguments.seconds * arguments.rate)):
+        raise ValueError("--seconds and --rate must be finite and positive")
+    requested = math.ceil(arguments.seconds * arguments.rate)
+    if requested > MAX_STREAM // sessions * sessions * MAX_REQUESTS:
+        raise ValueError("workload would exhaust journal stream IDs; lower --seconds or --rate")
+    rotations = 0
     stats = Stats()
     with tempfile.TemporaryDirectory(prefix="wings-agent-soak-") as store, notes_service() as service:
         options = (vm, bundle, 64, "--host-io", "io.tcp,clock.now_ms", "--journal-dir", store)
         cpu_limit = max(30, int(arguments.seconds * (arguments.workers + 2)) + 10)
         with serve(*options, route=ROUTE, workers=arguments.workers, cpu_limit=cpu_limit) as address, \
                 closing(HTTPConnection(address, timeout=5)) as client:
-            for model in models:
-                budget = 600 if model.timeout_session else 2500
-                open_session(client, model.sid, service, budget=budget)
-            sampler = MetricsSampler(address)
-            sampler.start()
-            try:
-                business_workload(address, models, seconds=arguments.seconds, rate=arguments.rate,
-                                  clients=arguments.clients, seed=arguments.seed, stats=stats)
-            finally:
-                sampler.stop.set()
-                sampler.join(timeout=5)
-            if sampler.error is not None:
-                raise sampler.error
+            models = session_round(client, 1, sessions, service)
+            pacer = Pacer(arguments.seconds, arguments.rate, requested)
+            with sample_metrics(address, 0.25) as sampler:
+                while True:
+                    business_workload(address, models, pacer=pacer, clients=arguments.clients,
+                                      seed=arguments.seed + rotations, stats=stats)
+                    for model in models:
+                        verify_session_status(client, model)
+                    if stats.operations >= requested or time.monotonic() >= pacer.deadline:
+                        break
+                    if any(model.next_id <= MAX_REQUESTS for model in models):
+                        raise AssertionError("workload stopped before filling the session batch")
+                    rotate_sessions(client, models, service)
+                    rotations += 1
+                    models = session_round(client, rotations * sessions + 1, sessions, service)
             with closing(HTTPConnection(address, timeout=5)) as client:
-                for model in models:
-                    verify_session_status(client, model)
                 metrics = get(client, "/metrics")
                 if metrics["fault_reports_recorded"] != 0:
                     raise AssertionError(f"normal Agent soak registered faults: {metrics['fault_reports_recorded']}")
@@ -339,16 +315,14 @@ def soak_business(compiler, vm, bundle, parent, arguments):
                     raise AssertionError(f"expected {sessions + 1} live actors, got {metrics['live_actors']}")
                 if get(client, "/faults"):
                     raise AssertionError("normal Agent soak produced fault entries")
-            first = sampler.samples[0]["allocator_requested_bytes"] if sampler.samples else 0
-            peak = max((sample["allocator_requested_bytes"] for sample in sampler.samples), default=0)
-            if peak > max(first * 4, 16 * 1024 * 1024):
-                raise AssertionError(f"allocator grew without bound during Agent soak: {first} -> {peak}")
     return {
         "sessions": sessions,
-        "operations": stats.summary(),
+        "rotations": rotations,
+        "streams": sessions * (rotations + 1),
+        "requested_operations": requested,
+        "operations": {**stats.summary(), "dedup_conflict_checks": stats.checks + rotations * 2},
         "metrics": metrics,
-        "samples": len(sampler.samples),
-        "allocator_requested_bytes": {"first": first, "peak": peak},
+        **sampler.summary(),
     }
 
 
@@ -413,7 +387,7 @@ def verify(compiler, vm, arguments, parent):
     }
     print(
         "Agent soak passed: "
-        f"{report['business']['sessions']} sessions, "
+        f"{report['business']['sessions']} sessions, {report['business']['rotations']} rotations, "
         f"{report['business']['operations']['operations']} operations, "
         f"recovery {report['crash_recovery']['recovery_s']}s, "
         f"corrupt journal isolated"

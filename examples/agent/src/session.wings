@@ -1,6 +1,6 @@
 import "./history" { Receipt, number, text, requests, receipt, intent, finish, completion, apply_event, recover }
 import "@journal" { load, replay, append }
-import "@http/protocol" { Decoder, decoder, request, receive, read_more }
+import "./http/protocol" { Decoder, decoder, request, receive, read_more }
 
 pub struct SessionStatus {
   busy: int,
@@ -18,6 +18,28 @@ struct Journal { phase: str, revision: int, writing: json, waiting: json }
 struct Lanes { first: json, second: json, result: str }
 struct Transfer { buffered: Decoder, reuse: bool, deadline: int }
 struct Transfers { first: Transfer, second: Transfer }
+
+enum JournalEvent { Enqueue(json), Committed }
+enum JournalAction { Append, Wait, Reject }
+struct Transition { next: Journal, action: JournalAction }
+
+fn transition(current: Journal, event: JournalEvent) -> Transition {
+  if current.phase != "ready" { return Transition(current, JournalAction::Reject) }
+  match event {
+    JournalEvent::Enqueue(value) => {
+      if current.writing.len() == 0 {
+        return Transition(Journal { writing: value, ..current }, JournalAction::Append)
+      }
+      if current.waiting.len() != 0 { return Transition(current, JournalAction::Reject) }
+      Transition(Journal { waiting: value, ..current }, JournalAction::Wait)
+    }
+    JournalEvent::Committed => {
+      let next = Journal("ready", current.revision + 1, current.waiting, json::object())
+      let action = if next.writing.len() != 0 { JournalAction::Append } else { JournalAction::Wait }
+      Transition(next, action)
+    }
+  }
+}
 
 fn reserve(lanes: Lanes, phase: str, view: json, event: json) -> Lanes {
   if phase != "ready" { return Lanes { result: phase, ..lanes } }
@@ -59,6 +81,8 @@ fn request_bytes(service: str, command: json, lane: int, reuse: bool) -> bytes {
 pub actor Session(stream: int, service: str, budget: int) {
   state config = Config(stream, service, budget)
   state journal = Journal("recovering", 0, json::object(), json::object())
+  state journal_request: req? = null
+  state waiter: ReplyTo<int>? = null
   state view = json::object()
   state lanes = Lanes(json::object(), json::object(), "")
   state lane_a: req? = null
@@ -68,22 +92,40 @@ pub actor Session(stream: int, service: str, budget: int) {
 
   pub on start(owner: pid) {
     owner.monitor(owner_down)
-    hostcall_async("io.journal", load(config.stream), 5s, then: loaded);
+    journal_request = hostcall_async("io.journal", load(config.stream), 5s, then: loaded)
   }
 
   on down owner_down(dead: pid, reason: ExitReason) { self.stop() }
 
+  pub on wait_ready -> int {
+    if journal.phase == "ready" { return 1 }
+    if journal.phase != "recovering" { return 0 }
+    if waiter != null { return -1 }
+    let handle = defer_reply()
+    waiter = handle
+    handle
+  }
+
   on reply loaded(id: req, res: Reply<bytes>) {
+    let active = journal_request else { stale += 1; return }
+    if active != id { stale += 1; return }
+    journal_request = null
     journal.phase = "unavailable"
     match res {
       Reply::Ok(raw) => {
         if let record = replay(raw, json::object()) {
-          view = recover(record)
-          journal.revision = record.revision
-          journal.phase = "ready"
+          if let restored = recover(record) {
+            view = restored
+            journal.revision = record.revision
+            journal.phase = "ready"
+          }
         }
       }
       _ => {}
+    }
+    if let handle = waiter {
+      waiter = null
+      handle.reply(if journal.phase == "ready" { 1 } else { 0 });
     }
   }
 
@@ -118,26 +160,35 @@ pub actor Session(stream: int, service: str, budget: int) {
   }
 
   on record(event: json) {
-    if journal.phase == "ready" {
-      if journal.writing.len() == 0 {
-        journal.writing = event
-        hostcall_async("io.journal", append(config.stream, journal.revision, view, event, 4), 5s, then: saved);
-      } else {
-        journal.waiting = event
-      }
+    let step = transition(journal, JournalEvent::Enqueue(event))
+    journal = step.next
+    match step.action {
+      JournalAction::Append => { self.tell(flush) }
+      JournalAction::Wait => {}
+      JournalAction::Reject => { journal.phase = "unavailable" }
     }
   }
 
+  on flush {
+    if journal.phase != "ready" { return }
+    let payload = append(config.stream, journal.revision, view, journal.writing, 4)
+    journal_request = hostcall_async("io.journal", payload, 5s, then: saved)
+  }
+
   on reply saved(id: req, res: Reply<bytes>) {
+    let active = journal_request else { stale += 1; return }
+    if active != id || journal.phase != "ready" { stale += 1; return }
+    journal_request = null
     match res {
       Reply::Ok(raw) => {
         let event = journal.writing
         view = apply_event(view, event)
-        journal.revision += 1
-        journal.writing = journal.waiting
-        journal.waiting = json::object()
-        if journal.writing.len() != 0 {
-          hostcall_async("io.journal", append(config.stream, journal.revision, view, journal.writing, 4), 5s, then: saved);
+        let step = transition(journal, JournalEvent::Committed)
+        journal = step.next
+        match step.action {
+          JournalAction::Append => { self.tell(flush) }
+          JournalAction::Wait => {}
+          JournalAction::Reject => { journal.phase = "unavailable"; return }
         }
         let key = number(event, "key")
         let first = number(lanes.first, "key") == key
@@ -169,6 +220,16 @@ pub actor Session(stream: int, service: str, budget: int) {
       _ => { journal.phase = "unavailable" }
     }
   }
+
+  pub on close -> str {
+    if journal.phase != "ready" { return journal.phase }
+    if lanes.first.len() != 0 || lanes.second.len() != 0 { return "busy" }
+    journal.phase = "closing"
+    self.tell(retire)
+    "closing"
+  }
+
+  on retire { self.stop() }
 
   pub on cancel_inflight -> str {
     if lanes.first.len() == 0 && lanes.second.len() == 0 { return "idle" }

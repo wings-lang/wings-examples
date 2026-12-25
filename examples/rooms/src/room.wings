@@ -1,12 +1,14 @@
-const MAX_MEMBERS = 32
+pub const MAX_MEMBERS = 32
 const IDLE_WINDOW = 5m
 
 pub actor Room {
+  state limit = MAX_MEMBERS
   state users: map<int, bool> = #{}
   state roster: [int] = []
   state touched = false
 
-  pub on start(owner: pid) {
+  pub on start(owner: pid, capacity: int) {
+    limit = capacity
     owner.monitor(owner_down)
     self.send_after(IDLE_WINDOW, check_idle)
   }
@@ -25,7 +27,7 @@ pub actor Room {
     if user_id <= 0 { return "invalid_id" }
     touched = true
     if users.contains(user_id) { return "present" }
-    if users.len() >= MAX_MEMBERS { return "full" }
+    if users.len() >= limit { return "full" }
     users = users.set(user_id, true)
     roster = []
     "joined"

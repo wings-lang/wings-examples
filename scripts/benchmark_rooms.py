@@ -104,6 +104,8 @@ def measure(args, concurrency, quota):
                 'node', aot.ROOT / 'scripts/rooms_reference.mjs', str(args.rooms), str(args.members)], cpu_limit=args.cpu_limit))
         else:
             options = ['--route-messages', str(args.route_messages)] if args.route_messages else []
+            if entry:
+                options.extend(['--rpc', 'join,leave,members'])
             if args.http_mode:
                 options.extend(['--http-mode', args.http_mode])
             if args.partitions > 1:
@@ -117,7 +119,7 @@ def measure(args, concurrency, quota):
             with closing(HTTPConnection(address, timeout=3)) as setup:
                 for room in room_ids:
                     if not entry:
-                        expect(setup, '/create', [room], 'created')
+                        expect(setup, '/create', [room, 32], 'created')
                     for member in members:
                         expect(setup, endpoint(room, 'join'), [member], 'joined')
             backend = address

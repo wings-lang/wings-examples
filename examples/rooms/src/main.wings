@@ -1,16 +1,17 @@
-pub import "./room" { Room }
+pub import "./room" { Room, MAX_MEMBERS }
 
 const MAX_ROOMS = 128
 
 actor Registry {
   state directory: map<int, pid<Room>> = #{}
 
-  pub on create(room_id: int) -> str {
+  pub on create(room_id: int, capacity: int) -> str {
     if room_id <= 0 { return "invalid_id" }
+    if capacity <= 0 || capacity > MAX_MEMBERS { return "invalid_capacity" }
     if directory.contains(room_id) { return "exists" }
     if directory.len() >= MAX_ROOMS { return "full" }
     let room = spawn Room()
-    room.tell(start(self))
+    room.tell(start(self, capacity))
     room.monitor(room_down)
     directory = directory.set(room_id, room)
     "created"
