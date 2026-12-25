@@ -173,7 +173,7 @@ def workload(address, token, clients, rounds):
     def exercise(key):
         samples = {'rooms': [], 'agent': []}
         with closing(Client(address, token)) as client:
-            expect(client, '/rooms/create', [key], 'created')
+            expect(client, '/rooms/create', [key, 32], 'created')
             open_session(client, key)
             start.wait()
             for turn in range(rounds):
@@ -222,7 +222,7 @@ def verify(vm, parent, clients=2, rounds=1):
                 client = stack.enter_context(closing(Client(address, token)))
                 check_boundary(client)
                 post(client, '/rooms/1/members', [], 404)
-                expect(client, '/rooms/create', [1], 'created')
+                expect(client, '/rooms/create', [1, 32], 'created')
                 expect(client, '/rooms/1/members', [], [])
                 expect(client, '/rooms/1/join', [7], 'joined')
                 if not restart:

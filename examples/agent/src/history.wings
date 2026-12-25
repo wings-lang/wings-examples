@@ -61,8 +61,11 @@ pub fn apply_event(view: json, event: json) -> json {
   next
 }
 
-pub fn recover(record: Replay) -> json {
-  var view = record.snapshot
+pub fn recover(record: Replay) -> json? {
+  if let schema = record.snapshot.get("schema") {
+    if schema != json::int(1) { return null }
+  }
+  var view = record.snapshot.set("schema", json::int(1))
   for offset in 0..record.events.len() {
     view = apply_event(view, record.events.at(offset) ?? fail("missing event"))
   }

@@ -1,0 +1,65 @@
+fn endpoint(authority: bytes, secure: bool) -> bytes {
+  if authority.len() == 0 || authority.len() > 300 { return b"" }
+  var cursor = 0
+  if authority.at(0) == 91 {
+    cursor = 1
+    while cursor < authority.len() && authority.at(cursor) != 93 {
+      let digit = authority.at(cursor)
+      if digit != 58 && digit != 46 && !(digit >= 48 && digit <= 57) && !((digit | 32) >= 97 && (digit | 32) <= 102) { return b"" }
+      cursor += 1
+    }
+    if cursor == 1 || cursor == authority.len() { return b"" }
+    cursor += 1
+  } else {
+    while cursor < authority.len() && authority.at(cursor) != 58 {
+      let digit = authority.at(cursor)
+      if digit != 45 && digit != 46 && !(digit >= 48 && digit <= 57) && !((digit | 32) >= 97 && (digit | 32) <= 122) { return b"" }
+      cursor += 1
+    }
+    if cursor == 0 { return b"" }
+  }
+  if cursor == authority.len() {
+    if secure { return authority + b":443" }
+    return authority + b":80"
+  }
+  if authority.at(cursor) != 58 || authority.len() - cursor > 6 { return b"" }
+  var port = 0
+  for index in (cursor + 1)..authority.len() {
+    let digit = authority.at(index) - 48
+    if digit < 0 || digit > 9 { return b"" }
+    port = port * 10 + digit
+  }
+  if port == 0 || port > 65535 { b"" } else { authority }
+}
+
+pub fn request(lane: int, method: str, url: str, body: bytes, reuse: bool) -> bytes {
+  if lane < 0 || lane >= 16 || body.len() > 49152 { return b"" }
+  let allowed = match method {
+    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => true,
+    _ => false,
+  }
+  let raw = url.bytes()
+  if !allowed || raw.len() < 8 || raw.len() > 2048 { return b"" }
+  let secure = url.len() >= 8 && url[0..8] == "https://"
+  if !secure && (url.len() < 7 || url[0..7] != "http://") { return b"" }
+  let start = if secure { 8 } else { 7 }
+  var split = raw.len()
+  for index in start..raw.len() {
+    let digit = raw.at(index)
+    if digit <= 32 || digit >= 127 || digit == 35 || digit == 92 { return b"" }
+    if split == raw.len() && (digit == 47 || digit == 63) { split = index }
+  }
+  let authority = raw[start..split]
+  let address = endpoint(authority, secure)
+  if address.len() == 0 { return b"" }
+  let suffix = raw[split..]
+  let path = if suffix.len() == 0 || suffix.at(0) == 63 { b"/" + suffix } else { suffix }
+  let mode = (if reuse { 2 } else { 1 }) + (if secure { 3 } else { 0 })
+  let prefix = bytes::fill(10, 0).set(0, lane).set(1, mode).set_i64(2, address.len())
+  let size = body.len()
+  let headers = f" HTTP/1.1\r\nHost: {authority.to_str()}\r\nContent-Type: application/json\r\nContent-Length: {size}\r\n\r\n"
+  prefix + address + method.bytes() + b" " + path + headers.bytes() + body
+}
+
+pub fn read_more(lane: int) -> bytes => b"\x00\x00".set(0, lane)
+pub fn close(lane: int) -> bytes => b"\x00\x03".set(0, lane)

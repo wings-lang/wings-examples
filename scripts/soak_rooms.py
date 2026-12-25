@@ -18,47 +18,12 @@ import threading
 import time
 
 import aot_support as aot
+from soak_stats import Stats, sample_metrics
 from verify_rooms import expect, get, post, serve, wait_for
 
 ROUTE = "rooms:Room:join,leave,members"
 MAX_ROOMS = 128
 MAX_MEMBERS = 32
-
-
-def percentile(samples, fraction):
-    if not samples:
-        return None
-    ordered = sorted(samples)
-    index = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * fraction))))
-    return round(ordered[index], 3)
-
-
-class Stats:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.operations = 0
-        self.latencies = []
-        self.errors = 0
-
-    def record(self, elapsed, *, error=False):
-        with self.lock:
-            self.operations += 1
-            self.latencies.append(elapsed * 1000)
-            if error:
-                self.errors += 1
-
-    def summary(self):
-        with self.lock:
-            return {
-                "operations": self.operations,
-                "errors": self.errors,
-                "latency_ms": {
-                    "p50": percentile(self.latencies, 0.50),
-                    "p95": percentile(self.latencies, 0.95),
-                    "p99": percentile(self.latencies, 0.99),
-                    "max": round(max(self.latencies), 3) if self.latencies else None,
-                },
-            }
 
 
 class Model:
@@ -153,7 +118,7 @@ def run_operation(client, model, rng, stats, room_ids, member_ids):
                 expected = "exists"
             else:
                 expected = model.create(room)
-            timed_request(stats, lambda: expect(client, "/create", [room], expected))
+            timed_request(stats, lambda: expect(client, "/create", [room, MAX_MEMBERS], expected))
             if expected == "created":
                 model.add_room(room)
         elif not model.exists(room):
@@ -220,26 +185,6 @@ def check_members(client, model):
             raise AssertionError(f"room {room}: expected members {sorted(expected)}, got {actual}")
 
 
-class MetricsSampler(threading.Thread):
-    def __init__(self, address, interval=0.2):
-        super().__init__(daemon=True)
-        self.address = address
-        self.interval = interval
-        self.stop = threading.Event()
-        self.samples = []
-        self.error = None
-
-    def run(self):
-        with closing(HTTPConnection(self.address, timeout=3)) as client:
-            while not self.stop.is_set():
-                try:
-                    self.samples.append(get(client, "/metrics"))
-                except Exception as error:  # noqa: BLE001 - surfaced after join
-                    self.error = error
-                    return
-                self.stop.wait(self.interval)
-
-
 def assert_metrics(metrics, *, rooms, faults=0):
     if metrics["fault_reports_recorded"] != faults:
         raise AssertionError(f"unexpected fault reports: {metrics['fault_reports_recorded']}")
@@ -259,35 +204,23 @@ def soak_business(compiler, vm, parent, arguments):
                    cpu_limit=cpu_limit) as address:
             with closing(HTTPConnection(address, timeout=5)) as setup:
                 for room in range(1, arguments.rooms + 1):
-                    expect(setup, "/create", [room], "created")
+                    expect(setup, "/create", [room, MAX_MEMBERS], "created")
             model = Model(arguments.rooms)
             room_ids = list(range(1, arguments.rooms + 9))
             member_ids = list(range(1, arguments.members + 9))
-            sampler = MetricsSampler(address)
-            sampler.start()
-            try:
+            with sample_metrics(address) as sampler:
                 business_workload(address, model, seconds=arguments.seconds, clients=arguments.clients,
                                   seed=arguments.seed, room_ids=room_ids, member_ids=member_ids, stats=stats)
-            finally:
-                sampler.stop.set()
-                sampler.join(timeout=5)
-            if sampler.error is not None:
-                raise sampler.error
             with closing(HTTPConnection(address, timeout=5)) as client:
                 check_members(client, model)
                 metrics = get(client, "/metrics")
                 assert_metrics(metrics, rooms=len(model.rooms))
                 if get(client, "/faults"):
                     raise AssertionError("normal Rooms workload registered a fault")
-            first = sampler.samples[0]["allocator_requested_bytes"] if sampler.samples else 0
-            peak = max((sample["allocator_requested_bytes"] for sample in sampler.samples), default=0)
-            if peak > max(first * 4, 16 * 1024 * 1024):
-                raise AssertionError(f"allocator grew without bound during Rooms soak: {first} -> {peak}")
             return {
                 "operations": stats.summary(),
                 "metrics": metrics,
-                "samples": len(sampler.samples),
-                "allocator_requested_bytes": {"first": first, "peak": peak},
+                **sampler.summary(),
             }
 
 
@@ -315,7 +248,7 @@ def soak_entry_crash(compiler, vm, parent, arguments):
     with serve(vm, bundle, 64, workers=arguments.workers) as address, \
             closing(HTTPConnection(address, timeout=5)) as client:
         for room in range(1, 9):
-            expect(client, "/create", [room], "created")
+            expect(client, "/create", [room, MAX_MEMBERS], "created")
             expect(client, f"/rooms/{room}/join", [room], "joined")
         before = get(client, "/metrics")
         started = time.monotonic()
@@ -331,12 +264,12 @@ def soak_entry_crash(compiler, vm, parent, arguments):
             raise AssertionError("entry crash did not record a fault report")
         if not get(client, "/faults"):
             raise AssertionError("entry crash produced no fault entry")
-        expect(client, "/create", [1], "created")
+        expect(client, "/create", [1, MAX_MEMBERS], "created")
         expect(client, "/rooms/1/members", [], [])
         expect(client, "/rooms/1/join", [7], "joined")
         model = Model(0)
         for room in range(2, 5):
-            expect(client, "/create", [room], "created")
+            expect(client, "/create", [room, MAX_MEMBERS], "created")
         model.rooms = {1: {7}, 2: set(), 3: set(), 4: set()}
         stats = Stats()
         business_workload(address, model, seconds=min(1.0, max(0.3, arguments.seconds / 4)),
@@ -358,7 +291,7 @@ def soak_process_restart(compiler, vm, parent, arguments):
     aot.command([compiler, "build-app", aot.ROOT / "examples/rooms", "-o", bundle])
     with serve(vm, bundle, 64, workers=arguments.workers, kill_on_exit=True) as address, \
             closing(HTTPConnection(address, timeout=5)) as client:
-        expect(client, "/create", [5], "created")
+        expect(client, "/create", [5, MAX_MEMBERS], "created")
         expect(client, "/rooms/5/join", [6], "joined")
         expect(client, "/rooms/5/members", [], [6])
     started = time.monotonic()
@@ -367,7 +300,7 @@ def soak_process_restart(compiler, vm, parent, arguments):
         wait_for("restart readiness", lambda: get(client, "/readyz") == {"ready": True}, timeout=10)
         recovered = time.monotonic() - started
         wait_for("restart room lookup", lambda: post(client, "/rooms/5/members", [], (404, 503)) == "not_found", timeout=10)
-        expect(client, "/create", [5], "created")
+        expect(client, "/create", [5, MAX_MEMBERS], "created")
         expect(client, "/rooms/5/members", [], [])
         expect(client, "/rooms/5/join", [6], "joined")
         if get(client, "/faults"):
@@ -380,7 +313,7 @@ def soak_idle_expiry(compiler, vm, parent, arguments):
     with serve(vm, bundle, 16, workers=1) as address, \
             closing(HTTPConnection(address, timeout=5)) as client:
         for room in (1, 2, 3):
-            expect(client, "/create", [room], "created")
+            expect(client, "/create", [room, MAX_MEMBERS], "created")
             expect(client, f"/rooms/{room}/join", [room], "joined")
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
@@ -398,7 +331,7 @@ def soak_idle_expiry(compiler, vm, parent, arguments):
         wait_for("active room retirement", lambda: (
             (metrics := get(client, "/metrics"))["live_actors"] == 1 and metrics["timers_pending"] == 0
         ), timeout=5)
-        expect(client, "/create", [2], "created")
+        expect(client, "/create", [2, MAX_MEMBERS], "created")
         expect(client, "/rooms/2/members", [], [])
     return {"idle_window_ms": 400}
 
