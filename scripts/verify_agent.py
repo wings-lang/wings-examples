@@ -337,15 +337,16 @@ def check_recovery(client, service, snapshots, original, calls):
 
 def check_http_sources():
     root = aot.ROOT / "examples/agent"
-    digest = "25022e26f3f8e7ea60c35df36be4c840cf8dc5c070400f723a4a0fba0b6744a1"
+    if (root / "src/http").exists():
+        raise AssertionError("unexpected duplicate src/http directory; agent must import @http/protocol")
+    manifest = json.loads((root / "wings.json").read_text())
+    http_dep = manifest.get("dependencies", {}).get("http", {})
+    digest = (http_dep.get("hash") or "").removeprefix("sha256:")
     archive = root / "vendor/sha256" / f"{digest}.tar.gz"
+    if not digest or not archive.is_file():
+        raise AssertionError("missing vendored wings-http archive")
     if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
         raise AssertionError("wings-http archive hash mismatch")
-    with tarfile.open(archive) as package:
-        for name in ("protocol.wings", "response.wings"):
-            member = f"wings-http-55439ec705e2a680fd96a0a82d53f94197fca176/src/{name}"
-            if (root / "src/http" / name).read_bytes() != package.extractfile(member).read():
-                raise AssertionError(f"vendored HTTP source differs from archive: {name}")
 
 
 def check_migration(compiler, vm, current, service, store):

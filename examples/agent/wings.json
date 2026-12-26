@@ -12,6 +12,10 @@
     "journal": {
       "url": "https://github.com/wings-lang/wings-journal/archive/cf654890214ac454a93abd1757a96ca42f5be6e6.tar.gz",
       "hash": "sha256:3320a67c265f7b1fa59d07093ea4a9d230d876e8fc82eb5bb9809135b76b46f3"
+    },
+    "http": {
+      "url": "https://github.com/wings-lang/wings-http/archive/3f5dbcefe016f4bd8dbb705ae27a9afde01de910.tar.gz",
+      "hash": "sha256:7cfce6fd44bb06c0c48acda1f34c37a51b39986a4be3f49ef2f3894bd947afaa"
     }
   },
   "rpc": [

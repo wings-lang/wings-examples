@@ -1,6 +1,6 @@
 import "./history" { Receipt, number, text, requests, receipt, intent, finish, completion, apply_event, recover }
 import "@journal" { load, replay, replace_events }
-import "./http/protocol" { Decoder, decoder, request, receive, read_more }
+import "@http/protocol" { Decoder, decoder, request, receive, read_more }
 
 pub struct SessionStatus {
   busy: int,
