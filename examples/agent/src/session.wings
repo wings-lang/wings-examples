@@ -1,5 +1,5 @@
 import "./history" { Receipt, number, text, requests, receipt, intent, finish, completion, apply_event, recover }
-import "@journal" { load, replay, append }
+import "@journal" { load, replay, replace_events }
 import "./http/protocol" { Decoder, decoder, request, receive, read_more }
 
 pub struct SessionStatus {
@@ -14,7 +14,20 @@ pub struct SessionStatus {
 }
 
 struct Config { stream: int, url: str, budget: int }
-struct Journal { phase: str, revision: int, writing: json, waiting: json }
+struct Journal { phase: str, revision: int, snapshot: json, events: json, writing: json, waiting: json }
+
+fn push_event(events: json, item: json) -> json {
+  var out: [json] = []
+  var index = events.len() - 1
+  out = [item, ..out]
+  while index >= 0 {
+    if let existing = events.at(index) {
+      out = [existing, ..out]
+    }
+    index -= 1
+  }
+  json::array(out)
+}
 struct Lanes { first: json, second: json, result: str }
 struct Transfer { buffered: Decoder, reuse: bool, deadline: int }
 struct Transfers { first: Transfer, second: Transfer }
@@ -34,7 +47,12 @@ fn transition(current: Journal, event: JournalEvent) -> Transition {
       Transition(Journal { waiting: value, ..current }, JournalAction::Wait)
     }
     JournalEvent::Committed => {
-      let next = Journal("ready", current.revision + 1, current.waiting, json::object())
+      let next_snapshot = if current.revision > 0 && current.revision % 4 == 0 {
+        current.snapshot
+      } else {
+        current.snapshot
+      }
+      let next = Journal("ready", current.revision + 1, next_snapshot, current.events, current.waiting, json::object())
       let action = if next.writing.len() != 0 { JournalAction::Append } else { JournalAction::Wait }
       Transition(next, action)
     }
@@ -80,7 +98,7 @@ fn request_bytes(service: str, command: json, lane: int, reuse: bool) -> bytes {
 
 pub actor Session(stream: int, service: str, budget: int) {
   state config = Config(stream, service, budget)
-  state journal = Journal("recovering", 0, json::object(), json::object())
+  state journal = Journal("recovering", 0, json::null(), json::array([]), json::object(), json::object())
   state journal_request: req? = null
   state waiter: ReplyTo<int>? = null
   state view = json::object()
@@ -92,7 +110,7 @@ pub actor Session(stream: int, service: str, budget: int) {
 
   pub on start(owner: pid) {
     owner.monitor(owner_down)
-    journal_request = hostcall_async("io.journal", load(config.stream), 5s, then: loaded)
+    journal_request = hostcall_async("io.store", load(config.stream), 5s, then: loaded)
   }
 
   on down owner_down(dead: pid, reason: ExitReason) { self.stop() }
@@ -117,6 +135,8 @@ pub actor Session(stream: int, service: str, budget: int) {
           if let restored = recover(record) {
             view = restored
             journal.revision = record.revision
+            journal.snapshot = record.snapshot
+            journal.events = record.events
             journal.phase = "ready"
           }
         }
@@ -171,8 +191,11 @@ pub actor Session(stream: int, service: str, budget: int) {
 
   on flush {
     if journal.phase != "ready" { return }
-    let payload = append(config.stream, journal.revision, view, journal.writing, 4)
-    journal_request = hostcall_async("io.journal", payload, 5s, then: saved)
+    let rotate = journal.revision > 0 && journal.revision % 4 == 0
+    let next_snapshot = if rotate { view } else { journal.snapshot }
+    let next_events = if rotate { json::array([journal.writing]) } else { push_event(journal.events, journal.writing) }
+    let payload = replace_events(config.stream, journal.revision, next_snapshot, next_events)
+    journal_request = hostcall_async("io.store", payload, 5s, then: saved)
   }
 
   on reply saved(id: req, res: Reply<bytes>) {
@@ -182,6 +205,13 @@ pub actor Session(stream: int, service: str, budget: int) {
     match res {
       Reply::Ok(raw) => {
         let event = journal.writing
+        let rotate = journal.revision > 0 && journal.revision % 4 == 0
+        if rotate {
+          journal.snapshot = view
+          journal.events = json::array([event])
+        } else {
+          journal.events = push_event(journal.events, event)
+        }
         view = apply_event(view, event)
         let step = transition(journal, JournalEvent::Committed)
         journal = step.next

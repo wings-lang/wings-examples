@@ -286,7 +286,7 @@ def soak_business(compiler, vm, bundle, parent, arguments):
     rotations = 0
     stats = Stats()
     with tempfile.TemporaryDirectory(prefix="wings-agent-soak-") as store, notes_service() as service:
-        options = (vm, bundle, 64, "--host-io", "io.tcp,clock.now_ms", "--journal-dir", store)
+        options = (vm, bundle, 64, "--host-io", "io.tcp,clock.now_ms", "--store-dir", store)
         cpu_limit = max(30, int(arguments.seconds * (arguments.workers + 2)) + 10)
         with serve(*options, route=ROUTE, workers=arguments.workers, cpu_limit=cpu_limit) as address, \
                 closing(HTTPConnection(address, timeout=5)) as client:
@@ -328,7 +328,7 @@ def soak_business(compiler, vm, bundle, parent, arguments):
 
 def soak_crash_recovery(compiler, vm, bundle, parent, arguments):
     with tempfile.TemporaryDirectory(prefix="wings-agent-fault-") as store, notes_service() as service:
-        options = (vm, bundle, 64, "--host-io", "io.tcp,clock.now_ms", "--journal-dir", store)
+        options = (vm, bundle, 64, "--host-io", "io.tcp,clock.now_ms", "--store-dir", store)
         with serve(*options, route=ROUTE, workers=arguments.workers, kill_on_exit=True) as address, \
                 closing(HTTPConnection(address, timeout=5)) as client:
             open_session(client, 1, service)
@@ -357,7 +357,7 @@ def soak_crash_recovery(compiler, vm, bundle, parent, arguments):
             wait_for("session 2 recovery", lambda: post(client, "/sessions/2/recovery", []) == {"string": "ready"})
             expect(client, "/sessions/2/create", [1, "journal-target"], "inflight")
             wait_completed(client, 2, 1)
-        journal = Path(store) / "2.journal"
+        journal = Path(store) / "2.store"
         journal.write_bytes(journal.read_bytes()[:-1])
         cpu_limit = max(30, int(arguments.seconds * (arguments.workers + 2)) + 10)
         with serve(*options, route=ROUTE, workers=arguments.workers, cpu_limit=cpu_limit) as address, \

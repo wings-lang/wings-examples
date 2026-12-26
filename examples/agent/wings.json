@@ -10,8 +10,8 @@
       "hash": "sha256:7daa4c7f36bd2fa296b1066c33ec47b12b659e906add96511b60e97c8dedabba"
     },
     "journal": {
-      "url": "https://github.com/wings-lang/wings-journal/archive/d20ee9d3b90392811867043d6d003ba2b382e724.tar.gz",
-      "hash": "sha256:623379102f3fa473ddcb6b3b2e9ff4f2aac4cf4e79b29d895437ef12c8fd7b85"
+      "url": "https://github.com/wings-lang/wings-journal/archive/cf654890214ac454a93abd1757a96ca42f5be6e6.tar.gz",
+      "hash": "sha256:3320a67c265f7b1fa59d07093ea4a9d230d876e8fc82eb5bb9809135b76b46f3"
     }
   },
   "rpc": [

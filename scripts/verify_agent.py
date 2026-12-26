@@ -360,7 +360,7 @@ def check_migration(compiler, vm, current, service, store):
     aot.command([compiler, "build-app", source, "--frozen", "-o", legacy])
     history.write_text(before + marker + after.replace('"schema", json::int(1)', '"schema", json::int(2)'))
     aot.command([compiler, "build-app", source, "--frozen", "-o", future])
-    options = (64, "--host-io", "io.tcp,clock.now_ms", "--journal-dir", store)
+    options = (64, "--host-io", "io.tcp,clock.now_ms", "--store-dir", store)
     calls = len(NotesHandler.calls)
     for bundle, session, keys in ((legacy, 7, range(1, 4)), (future, 8, range(1, 4)), (current, 7, range(4, 6))):
         with serve(vm, bundle, *options, route=ROUTE) as address, closing(HTTPConnection(address, timeout=6)) as client:
@@ -405,7 +405,7 @@ def verify(compiler, vm, bundle):
     aot.command([compiler, "build-app", aot.ROOT / "examples/agent", "--frozen", "-o", bundle])
     with tempfile.TemporaryDirectory(prefix="wings-journal-") as store, notes_service() as service:
         check_migration(compiler, vm, bundle, service, store)
-        options = (vm, bundle, 64, "--host-io", "io.tcp,clock.now_ms", "--journal-dir", store)
+        options = (vm, bundle, 64, "--host-io", "io.tcp,clock.now_ms", "--store-dir", store)
         with serve(*options, route=ROUTE, kill_on_exit=True) as address:
             with closing(HTTPConnection(address, timeout=5)) as client:
                 for session in range(1, 5):
@@ -429,7 +429,7 @@ def verify(compiler, vm, bundle):
         NotesHandler.release.set()
         with serve(*options, route=ROUTE) as address, closing(HTTPConnection(address, timeout=5)) as client:
             check_recovery(client, service, snapshots, original, calls)
-        journal = Path(store) / "2.journal"
+        journal = Path(store) / "2.store"
         journal.write_bytes(journal.read_bytes()[:-1])
         with serve(*options, route=ROUTE) as address, closing(HTTPConnection(address, timeout=5)) as client:
             open_session(client, 2, service, phase="unavailable")
