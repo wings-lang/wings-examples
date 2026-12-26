@@ -1,0 +1,180 @@
+// Pure HTML components shared across Mode B (full pages), Mode B+ (htmx/SSE fragments),
+// and Mode C (LiveView component replacement).
+// Components only accept render data; they never read sockets or mutate domain state.
+
+pub import "@web/html" { Html }
+import "@web/html" { attr, text, el, void_el, link, document, html_raw, escape_text, escape_attr }
+pub import "./room" { RoomSnapshot }
+
+pub struct MemberViewOptions {
+  filter: str,
+  page: int,
+  page_size: int,
+}
+
+// Shared member list component with stable id="room-members".
+// Carries data-room-instance and data-room-version so browsers apply only newer snapshots
+// and resynchronize if the room instance changes.
+pub fn render_member_list(snap: RoomSnapshot, opts: MemberViewOptions) -> Html {
+  let needle = opts.filter.trim().to_lowercase()
+  let size = if opts.page_size <= 0 { 32 } else { opts.page_size }
+  let page_num = if opts.page <= 0 { 1 } else { opts.page }
+  let start = (page_num - 1) * size
+  let stop = start + size
+
+  var matched = 0
+  var rev_items: [str] = []
+  if let arr = json::parse(snap.members_json) {
+    let count = arr.len()
+    var i = 0
+    while i < count {
+      if let entry = arr.at(i) {
+        let uid = if let id_j = entry.get("id") { id_j.as_int() ?? 0 } else { 0 }
+        let name = if let n_j = entry.get("name") { n_j.as_str() ?? f"user-{uid}" } else { f"user-{uid}" }
+        let label = f"{uid} {name}".to_lowercase()
+        if needle == "" || label.contains(needle) {
+          if matched >= start && matched < stop {
+            let safe_name = escape_text(name)
+            rev_items = [f"<li data-user-id=\"{uid}\">{safe_name} ({uid})</li>", ..rev_items]
+          }
+          matched += 1
+        }
+      }
+      i += 1
+    }
+  }
+  var ordered_items: [str] = []
+  for it in rev_items {
+    ordered_items = [it, ..ordered_items]
+  }
+  let inner = if ordered_items.is_empty() {
+    "<li class=\"empty\">No members</li>"
+  } else {
+    ordered_items.join("")
+  }
+  let safe_filter = escape_attr(opts.filter)
+  html_raw(
+    f"<ul id=\"room-members\" data-room-id=\"{snap.room_id}\" data-room-instance=\"{snap.instance_id}\" data-room-version=\"{snap.version}\" data-total=\"{snap.member_count}\" data-capacity=\"{snap.capacity}\" data-filter=\"{safe_filter}\" data-page=\"{page_num}\" data-filtered-total=\"{matched}\">{inner}</ul>"
+  )
+}
+
+pub fn render_status_banner(message: str, is_error: bool) -> Html {
+  if message == "" {
+    return html_raw("<div id=\"room-status\" role=\"status\"></div>")
+  }
+  let cls = if is_error { "error" } else { "ok" }
+  let safe_msg = escape_text(message)
+  html_raw(f"<div id=\"room-status\" role=\"status\" class=\"{cls}\">{safe_msg}</div>")
+}
+
+pub fn render_rooms_index(rooms_json: str, user_name: str, csrf_token: str, notice: str, is_error: bool) -> Html {
+  var rev: [Html] = []
+  if let arr = json::parse(rooms_json) {
+    let count = arr.len()
+    var i = 0
+    while i < count {
+      if let entry = arr.at(i) {
+        let rid = if let id_j = entry.get("id") { id_j.as_int() ?? 0 } else { 0 }
+        let cap = if let c_j = entry.get("capacity") { c_j.as_int() ?? 32 } else { 32 }
+        if rid > 0 {
+          let item = el("li", [attr("data-room-id", rid.to_str())], [
+            link(f"/rooms/{rid}", f"Room {rid} (capacity {cap})"),
+          ])
+          rev = [item, ..rev]
+        }
+      }
+      i += 1
+    }
+  }
+  var items: [Html] = []
+  for it in rev {
+    items = [it, ..items]
+  }
+  let list_children = if items.is_empty() {
+    [el("li", [attr("class", "empty")], [text("No rooms yet")])]
+  } else {
+    items
+  }
+  let create_form = el("form", [attr("id", "create-room-form"), attr("method", "POST"), attr("action", "/rooms")], [
+    void_el("input", [attr("type", "hidden"), attr("name", "csrf_token"), attr("value", csrf_token)]),
+    el("label", [], [text("Room ID "), void_el("input", [attr("type", "number"), attr("name", "room_id"), attr("min", "1")])]),
+    el("label", [], [text("Capacity "), void_el("input", [attr("type", "number"), attr("name", "capacity"), attr("value", "8"), attr("min", "1"), attr("max", "32")])]),
+    el("button", [attr("type", "submit")], [text("Create Room")]),
+  ])
+  document("Wings Rooms", [], [
+    el("header", [], [
+      el("h1", [], [text("Wings Rooms")]),
+      el("p", [], [text("Signed in as "), el("strong", [], [text(user_name)])]),
+    ]),
+    render_status_banner(notice, is_error),
+    el("section", [attr("aria-label", "Rooms")], [
+      el("h2", [], [text("Rooms")]),
+      el("ul", [attr("id", "room-list")], list_children),
+    ]),
+    el("section", [attr("aria-label", "Create Room")], [create_form]),
+  ])
+}
+
+pub fn render_room_page(
+  snap: RoomSnapshot,
+  user_name: str,
+  csrf_token: str,
+  notice: str,
+  is_error: bool,
+  back_href: str,
+  opts: MemberViewOptions,
+) -> Html {
+  let rid = snap.room_id
+  let rid_s = rid.to_str()
+  let join_form = el("form", [
+    attr("id", "join-form"),
+    attr("method", "POST"),
+    attr("action", f"/rooms/{rid}/join"),
+    attr("hx-post", f"/rooms/{rid}/join"),
+    attr("hx-target", "#room-members"),
+    attr("hx-swap", "outerHTML"),
+  ], [
+    void_el("input", [attr("type", "hidden"), attr("name", "csrf_token"), attr("value", csrf_token)]),
+    el("label", [], [text("Display name "), void_el("input", [attr("type", "text"), attr("name", "display_name"), attr("value", user_name)])]),
+    el("button", [attr("type", "submit")], [text("Join Room")]),
+  ])
+  let leave_form = el("form", [
+    attr("id", "leave-form"),
+    attr("method", "POST"),
+    attr("action", f"/rooms/{rid}/leave"),
+    attr("hx-post", f"/rooms/{rid}/leave"),
+    attr("hx-target", "#room-members"),
+    attr("hx-swap", "outerHTML"),
+  ], [
+    void_el("input", [attr("type", "hidden"), attr("name", "csrf_token"), attr("value", csrf_token)]),
+    el("button", [attr("type", "submit")], [text("Leave Room")]),
+  ])
+  let filter_form = el("form", [attr("id", "filter-form"), attr("method", "GET"), attr("action", f"/rooms/{rid}")], [
+    el("label", [], [text("Filter "), void_el("input", [attr("type", "text"), attr("name", "filter"), attr("value", opts.filter)])]),
+    el("button", [attr("type", "submit")], [text("Filter")]),
+  ])
+  let client_boot = html_raw(
+    "<script src=\"/assets/wings-live.js\"></script><script>(function(){if(!window.WingsLive)return;var r=document.getElementById('room-members');if(!r)return;var mode=new URLSearchParams(location.search).get('mode');if(mode==='live'){var proto=location.protocol==='https:'?'wss:':'ws:';window.WingsLive.connectLive(proto+'//'+location.host+'/rooms/" + rid_s + "/live');}else{window.WingsLive.connectSse('/rooms/" + rid_s + "/events','members','room-members');}})();</script>"
+  )
+  document(f"Room {rid}", [], [
+    el("header", [], [
+      link(back_href, "All Rooms"),
+      el("h1", [], [text(f"Room {rid}")]),
+      el("p", [], [text("Signed in as "), el("strong", [], [text(user_name)])]),
+    ]),
+    render_status_banner(notice, is_error),
+    el("section", [attr("aria-label", "Members")], [
+      el("h2", [], [text(f"Members ({snap.member_count}/{snap.capacity})")]),
+      render_member_list(snap, opts),
+    ]),
+    el("section", [attr("aria-label", "Actions")], [join_form, leave_form, filter_form]),
+    client_boot,
+  ])
+}
+
+pub fn render_error_page(status: int, title: str, detail: str) -> Html {
+  document(f"{status} {title}", [], [
+    el("h1", [], [text(f"{status} {title}")]),
+    el("p", [], [text(detail)]),
+  ])
+}

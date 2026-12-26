@@ -1,0 +1,229 @@
+// Domain layer: Room actor (owns members, capacity, instance_id, domain version)
+// and RoomRegistry actor (maps room_id -> Room pid, handles room recreation).
+
+pub const MAX_MEMBERS = 32
+pub const MAX_ROOMS = 128
+
+pub struct RoomSnapshot {
+  room_id: int,
+  instance_id: int,
+  version: int,
+  capacity: int,
+  member_count: int,
+  members_json: str,
+}
+
+pub struct RoomMutation {
+  status: str,
+  room_id: int,
+  instance_id: int,
+  version: int,
+  capacity: int,
+  member_count: int,
+  members_json: str,
+}
+
+pub struct RoomLookup {
+  room: pid<Room>?,
+  instance_id: int,
+}
+
+fn make_snapshot(rid: int, inst: int, ver: int, cap: int, users: map<int, str>) -> RoomSnapshot {
+  let ids = users.keys().sort()
+  var arr = json::array([])
+  for uid in ids {
+    let name = users.get(uid) ?? f"user-{uid}"
+    let item = json::object().set("id", json::int(uid)).set("name", json::str(name))
+    arr = arr.push(item)
+  }
+  RoomSnapshot {
+    room_id: rid,
+    instance_id: inst,
+    version: ver,
+    capacity: cap,
+    member_count: users.len(),
+    members_json: arr.render(),
+  }
+}
+
+pub fn decode_snapshot(raw: str) -> RoomSnapshot? {
+  let obj = json::parse(raw) else { return null }
+  let rid = obj.get("room_id")?.as_int() ?? 0
+  let inst = obj.get("instance_id")?.as_int() ?? 0
+  let ver = obj.get("version")?.as_int() ?? 0
+  let cap = obj.get("capacity")?.as_int() ?? 0
+  let cnt = obj.get("member_count")?.as_int() ?? 0
+  let mjson = obj.get("members_json")?.as_str() ?? "[]"
+  RoomSnapshot {
+    room_id: rid,
+    instance_id: inst,
+    version: ver,
+    capacity: cap,
+    member_count: cnt,
+    members_json: mjson,
+  }
+}
+
+pub actor Room {
+  state room_id = 0
+  state instance_id = 0
+  state limit = MAX_MEMBERS
+  state idle_ms = 300000
+  state version = 1
+  state users: map<int, str> = #{}
+  state waiters: [ReplyTo<str>] = []
+  state touched = false
+
+  pub on start(owner: pid, id: int, inst: int, capacity: int, idle_window_ms: int) {
+    room_id = id
+    instance_id = inst
+    limit = capacity
+    idle_ms = if idle_window_ms > 0 { idle_window_ms } else { 300000 }
+    owner.monitor(owner_down)
+    self.send_after(duration::from_ms(idle_ms), check_idle)
+  }
+
+  on down owner_down(_dead: pid, _reason: ExitReason) {
+    self.stop()
+  }
+
+  on check_idle {
+    if !touched {
+      self.stop()
+      return
+    }
+    touched = false
+    self.send_after(duration::from_ms(idle_ms), check_idle)
+  }
+
+  pub on join(user_id: int, display_name: str) -> RoomMutation {
+    if user_id <= 0 {
+      let s = make_snapshot(room_id, instance_id, version, limit, users)
+      return RoomMutation { status: "invalid_id", room_id: s.room_id, instance_id: s.instance_id, version: s.version, capacity: s.capacity, member_count: s.member_count, members_json: s.members_json }
+    }
+    touched = true
+    if users.contains(user_id) {
+      let s = make_snapshot(room_id, instance_id, version, limit, users)
+      return RoomMutation { status: "present", room_id: s.room_id, instance_id: s.instance_id, version: s.version, capacity: s.capacity, member_count: s.member_count, members_json: s.members_json }
+    }
+    if users.len() >= limit {
+      let s = make_snapshot(room_id, instance_id, version, limit, users)
+      return RoomMutation { status: "full", room_id: s.room_id, instance_id: s.instance_id, version: s.version, capacity: s.capacity, member_count: s.member_count, members_json: s.members_json }
+    }
+    let clean = if display_name.trim() == "" { f"user-{user_id}" } else { display_name }
+    users = users.set(user_id, clean)
+    version += 1
+    let snap = make_snapshot(room_id, instance_id, version, limit, users)
+    let encoded = json::object().set("room_id", json::int(snap.room_id)).set("instance_id", json::int(snap.instance_id)).set("version", json::int(snap.version)).set("capacity", json::int(snap.capacity)).set("member_count", json::int(snap.member_count)).set("members_json", json::str(snap.members_json)).render()
+    for handle in waiters {
+      let _ = handle.reply(encoded)
+    }
+    waiters = []
+    RoomMutation { status: "joined", room_id: snap.room_id, instance_id: snap.instance_id, version: snap.version, capacity: snap.capacity, member_count: snap.member_count, members_json: snap.members_json }
+  }
+
+  pub on leave(user_id: int) -> RoomMutation {
+    if user_id <= 0 {
+      let s = make_snapshot(room_id, instance_id, version, limit, users)
+      return RoomMutation { status: "invalid_id", room_id: s.room_id, instance_id: s.instance_id, version: s.version, capacity: s.capacity, member_count: s.member_count, members_json: s.members_json }
+    }
+    touched = true
+    if !users.contains(user_id) {
+      let s = make_snapshot(room_id, instance_id, version, limit, users)
+      return RoomMutation { status: "absent", room_id: s.room_id, instance_id: s.instance_id, version: s.version, capacity: s.capacity, member_count: s.member_count, members_json: s.members_json }
+    }
+    users = users.remove(user_id)
+    version += 1
+    let snap = make_snapshot(room_id, instance_id, version, limit, users)
+    let encoded = json::object().set("room_id", json::int(snap.room_id)).set("instance_id", json::int(snap.instance_id)).set("version", json::int(snap.version)).set("capacity", json::int(snap.capacity)).set("member_count", json::int(snap.member_count)).set("members_json", json::str(snap.members_json)).render()
+    for handle in waiters {
+      let _ = handle.reply(encoded)
+    }
+    waiters = []
+    RoomMutation { status: "left", room_id: snap.room_id, instance_id: snap.instance_id, version: snap.version, capacity: snap.capacity, member_count: snap.member_count, members_json: snap.members_json }
+  }
+
+  pub on snapshot -> RoomSnapshot {
+    touched = true
+    make_snapshot(room_id, instance_id, version, limit, users)
+  }
+
+  pub on watch(known_version: int) -> str {
+    touched = true
+    if version > known_version {
+      let snap = make_snapshot(room_id, instance_id, version, limit, users)
+      return json::object().set("room_id", json::int(snap.room_id)).set("instance_id", json::int(snap.instance_id)).set("version", json::int(snap.version)).set("capacity", json::int(snap.capacity)).set("member_count", json::int(snap.member_count)).set("members_json", json::str(snap.members_json)).render()
+    }
+    let h = defer_reply()
+    waiters = [h, ..waiters]
+    h
+  }
+
+  pub on close {
+    self.stop()
+  }
+}
+
+pub actor RoomRegistry {
+  state directory: map<int, pid<Room>> = #{}
+  state instances: map<int, int> = #{}
+  state capacities: map<int, int> = #{}
+  state next_instance = 1
+
+  pub on create(room_id: int, capacity: int, idle_window_ms: int) -> str {
+    if room_id <= 0 { return "invalid_id" }
+    if capacity <= 0 || capacity > MAX_MEMBERS { return "invalid_capacity" }
+    if directory.contains(room_id) { return "exists" }
+    if directory.len() >= MAX_ROOMS { return "full" }
+    let inst = next_instance
+    next_instance += 1
+    let room = spawn Room()
+    room.tell(start(self, room_id, inst, capacity, idle_window_ms))
+    room.monitor(room_down)
+    directory = directory.set(room_id, room)
+    instances = instances.set(room_id, inst)
+    capacities = capacities.set(room_id, capacity)
+    "created"
+  }
+
+  pub on close_room(room_id: int) -> bool {
+    let room = directory.get(room_id) else { return false }
+    directory = directory.remove(room_id)
+    instances = instances.remove(room_id)
+    capacities = capacities.remove(room_id)
+    room.tell(close)
+    true
+  }
+
+  on down room_down(dead: pid<Room>, _reason: ExitReason) {
+    for (room_id, room) in directory {
+      if room == dead {
+        directory = directory.remove(room_id)
+        instances = instances.remove(room_id)
+        capacities = capacities.remove(room_id)
+        break
+      }
+    }
+  }
+
+  pub on lookup(room_id: int) -> RoomLookup {
+    RoomLookup {
+      room: directory.get(room_id),
+      instance_id: instances.get(room_id) ?? 0,
+    }
+  }
+
+  pub on list_rooms -> str {
+    let ids = directory.keys().sort()
+    var arr = json::array([])
+    for rid in ids {
+      let inst = instances.get(rid) ?? 0
+      let cap = capacities.get(rid) ?? MAX_MEMBERS
+      let item = json::object().set("id", json::int(rid)).set("instance", json::int(inst)).set("capacity", json::int(cap))
+      arr = arr.push(item)
+    }
+    arr.render()
+  }
+
+  pub on count -> int => directory.len()
+}

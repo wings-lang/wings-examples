@@ -1,0 +1,23 @@
+{
+  "name": "rooms-ssr",
+  "kind": "app",
+  "wings": "0.0.6",
+  "entry": "src/main.wings",
+  "start": "Server",
+  "dependencies": {
+    "web": {
+      "path": "../../../wings-web"
+    }
+  },
+  "rpc": [
+    "start",
+    "start_with_config",
+    "port",
+    "create_room",
+    "close_room",
+    "create_session",
+    "revoke_session",
+    "stats",
+    "stop"
+  ]
+}

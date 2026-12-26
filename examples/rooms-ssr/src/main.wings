@@ -1,0 +1,1076 @@
+// Wings Rooms SSR (Mode B), htmx + SSE (Mode B+), and Stateful LiveView (Mode C).
+// Connection owner actor (`HttpShard`) owns all `io.tcp.listen` handles, bounded read/write queues,
+// and protocol framing. Business state stays in `Room` / `RoomRegistry`, login state in `SessionStore`,
+// and per-tab UI state in `LiveView`.
+
+import "@web/html" { html_render }
+import "@web/http" {
+  HttpRequest, ParseResult, parse_http_request, parse_form, parse_cookies,
+  header_contains_token, is_htmx_request, path_segments,
+  html_response, text_response, js_response, redirect_303, sse_headers, ws_upgrade_response
+}
+import "@web/session" { Session, SessionStore, check_csrf, check_origin }
+import "@web/sse" { SsePending, SseEnqueue, format_event, sse_pending_new, sse_enqueue, sse_on_written }
+import "@web/ws" { DecodeResult, accept_key, encode_text, encode_pong, encode_close, decode_client_frame }
+import "./room" { Room, RoomRegistry, RoomSnapshot, RoomMutation, RoomLookup, decode_snapshot }
+import "./components" {
+  MemberViewOptions,
+  render_member_list, render_rooms_index, render_room_page, render_error_page
+}
+import "./live_view" { LiveView }
+
+const MAX_READ_BUF = 16384
+const MAX_WS_WRITE_BUF = 32768
+const DEFAULT_READ_TIMEOUT_MS = 5000
+const DEFAULT_SSE_MAX_PENDING = 16384
+const DEFAULT_ROOM_IDLE_MS = 300000
+
+fn parse_view_opts(query: str) -> MemberViewOptions {
+  if query == "" { return MemberViewOptions { filter: "", page: 1, page_size: 32 } }
+  let q = parse_form(query)
+  let filter = q.get("filter") ?? ""
+  let page = int::parse(q.get("page") ?? "1") ?? 1
+  let page_size = int::parse(q.get("page_size") ?? "32") ?? 32
+  MemberViewOptions {
+    filter: filter,
+    page: if page > 0 { page } else { 1 },
+    page_size: if page_size > 0 && page_size <= 32 { page_size } else { 32 },
+  }
+}
+
+fn notice_from_query(query: str) -> str {
+  if query == "" { return "" }
+  let q = parse_form(query)
+  let code = q.get("notice") ?? ""
+  match code {
+    "joined" => "Joined room",
+    "present" => "Already a member",
+    "full" => "Room is full",
+    "left" => "Left room",
+    "absent" => "Not in room",
+    "created" => "Room created",
+    "exists" => "Room already exists",
+    "invalid_capacity" => "Invalid room capacity (1..32)",
+    "invalid_id" => "Invalid room ID",
+    _ => "",
+  }
+}
+
+struct PendingHttp {
+  req: HttpRequest,
+  session: Session?,
+  room_id: int,
+  action: str,
+  form: map<str, str>,
+  htmx: bool,
+  opts: MemberViewOptions,
+  notice: str,
+  is_error: bool,
+}
+
+struct SseConn {
+  room_id: int,
+  room: pid<Room>,
+  last_version: int,
+  last_instance: int,
+  queue: SsePending,
+  blocked: bool,
+}
+
+struct WsConn {
+  room_id: int,
+  view: pid<LiveView>,
+  recv_buf: bytes,
+  write_head: bytes,
+  write_tail: bytes,
+  blocked: bool,
+  closing: bool,
+}
+
+struct ShardCfg {
+  listener: int,
+  read_timeout_ms: int,
+  sse_max_pending: int,
+  room_idle_ms: int,
+  http_requests: int,
+  sse_evictions: int,
+  ws_closed: int,
+  errors: int,
+}
+
+pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: pid<SessionStore>) {
+  state owner = parent
+  state reg = registry
+  state sess = sessions
+  state cfg = ShardCfg {
+    listener: 0,
+    read_timeout_ms: DEFAULT_READ_TIMEOUT_MS,
+    sse_max_pending: DEFAULT_SSE_MAX_PENDING,
+    room_idle_ms: DEFAULT_ROOM_IDLE_MS,
+    http_requests: 0,
+    sse_evictions: 0,
+    ws_closed: 0,
+    errors: 0,
+  }
+  state req_bufs: map<int, bytes> = #{}
+  state pending_http: map<int, PendingHttp> = #{}
+  state sse_conns: map<int, SseConn> = #{}
+  state sse_watch_reqs: map<int, req> = #{}
+  state ws_conns: map<int, WsConn> = #{}
+  state ws_patch_reqs: map<int, req> = #{}
+
+  on do_close_conn(conn: int) {
+    req_bufs = req_bufs.remove(conn)
+    pending_http = pending_http.remove(conn)
+    let _ = hostcall_async("io.tcp.listen", <<7:u8, conn:i64be>>, 5s, then: on_closed)
+  }
+
+  on do_drop_sse(conn: int, evicted: bool) {
+    if let w = sse_watch_reqs.get(conn) {
+      w.cancel()
+      sse_watch_reqs = sse_watch_reqs.remove(conn)
+    }
+    if sse_conns.contains(conn) {
+      sse_conns = sse_conns.remove(conn)
+      if evicted { cfg = ShardCfg { sse_evictions: cfg.sse_evictions + 1, ..cfg } }
+    }
+    let _ = hostcall_async("io.tcp.listen", <<7:u8, conn:i64be>>, 5s, then: on_closed)
+  }
+
+  on do_drop_ws(conn: int) {
+    if let p = ws_patch_reqs.get(conn) {
+      p.cancel()
+      ws_patch_reqs = ws_patch_reqs.remove(conn)
+    }
+    if let wc = ws_conns.get(conn) {
+      let _ = wc.view.try_tell(close)
+      ws_conns = ws_conns.remove(conn)
+      cfg = ShardCfg { ws_closed: cfg.ws_closed + 1, ..cfg }
+    }
+    let _ = hostcall_async("io.tcp.listen", <<7:u8, conn:i64be>>, 5s, then: on_closed)
+  }
+
+  on do_send_http(conn: int, payload: bytes) {
+    pending_http = pending_http.remove(conn)
+    req_bufs = req_bufs.remove(conn)
+    let _ = hostcall_async("io.tcp.listen", <<4:u8, conn:i64be, payload:bytes>>, 5s, then: on_http_written(conn))
+  }
+
+  on do_send_error(conn: int, status: int, title: str, detail: str) {
+    let html = html_render(render_error_page(status, title, detail))
+    self.tell(do_send_http(conn, html_response(status, html, "")))
+  }
+
+  pub on start(addr: str, read_to_ms: int, sse_limit: int, idle_ms: int) {
+    cfg = ShardCfg {
+      read_timeout_ms: if read_to_ms > 0 { read_to_ms } else { cfg.read_timeout_ms },
+      sse_max_pending: if sse_limit > 0 { sse_limit } else { cfg.sse_max_pending },
+      room_idle_ms: if idle_ms > 0 { idle_ms } else { cfg.room_idle_ms },
+      ..cfg
+    }
+    let raw = addr.bytes()
+    let _ = hostcall_async("io.tcp.listen", <<1:u8, raw.len():i64be, raw:bytes>>, 5s, then: on_bound)
+  }
+
+  on reply on_bound(_id: req, res: Reply<bytes>) {
+    match res {
+      Reply::Ok(body) => {
+        if body.len() >= 10 {
+          let l = body.i64_at(0)
+          cfg = ShardCfg { listener: l, ..cfg }
+          let port = body.at(8) * 256 + body.at(9)
+          owner.tell(register_port(port))
+          let _ = hostcall_async("io.tcp.listen", <<2:u8, l:i64be>>, 30s, then: on_accept)
+        }
+      }
+      _ => { cfg = ShardCfg { errors: cfg.errors + 1, ..cfg } }
+    }
+  }
+
+  on reply on_accept(_id: req, res: Reply<bytes>) {
+    match res {
+      Reply::Ok(body) => {
+        if body.len() >= 8 {
+          let conn = body.i64_at(0)
+          let _ = hostcall_async("io.tcp.listen", <<3:u8, conn:i64be>>, duration::from_ms(cfg.read_timeout_ms), then: on_req_read(conn))
+        }
+      }
+      Reply::Timeout => {}
+      _ => { cfg = ShardCfg { errors: cfg.errors + 1, ..cfg } }
+    }
+    if cfg.listener != 0 {
+      let _ = hostcall_async("io.tcp.listen", <<2:u8, cfg.listener:i64be>>, 30s, then: on_accept)
+    }
+  }
+
+  on reply on_req_read(_id: req, conn: int, res: Reply<bytes>) {
+    match res {
+      Reply::Ok(body) => {
+        let <<0:u8, _:i64be, chunk:bytes>> = body else {
+          self.tell(do_close_conn(conn))
+          return
+        }
+        if chunk.len() == 0 {
+          self.tell(do_close_conn(conn))
+          return
+        }
+        let prev = req_bufs.get(conn) ?? b""
+        if prev.len() + chunk.len() > MAX_READ_BUF {
+          self.tell(do_send_error(conn, 413, "Payload Too Large", "Request exceeds size limit."))
+          return
+        }
+        let buf = prev + chunk
+        match parse_http_request(buf) {
+          ParseResult::NeedMore => {
+            req_bufs = req_bufs.set(conn, buf)
+            let _ = hostcall_async("io.tcp.listen", <<3:u8, conn:i64be>>, duration::from_ms(cfg.read_timeout_ms), then: on_req_read(conn))
+          }
+          ParseResult::Error(code, msg) => {
+            self.tell(do_send_error(conn, code, msg, msg))
+          }
+          ParseResult::Ready(req) => {
+            req_bufs = req_bufs.remove(conn)
+            cfg = ShardCfg { http_requests: cfg.http_requests + 1, ..cfg }
+            self.tell(do_route_request(conn, req))
+          }
+        }
+      }
+      Reply::Timeout => {
+        self.tell(do_send_error(conn, 408, "Request Timeout", "Timed out waiting for request."))
+      }
+      _ => {
+        cfg = ShardCfg { errors: cfg.errors + 1, ..cfg }
+        self.tell(do_close_conn(conn))
+      }
+    }
+  }
+
+  on do_route_request(conn: int, req: HttpRequest) {
+    if req.method == "GET" && req.path == "/health" {
+      self.tell(do_send_http(conn, text_response(200, "ok")))
+      return
+    }
+    if req.method == "GET" && req.path == "/assets/wings-live.js" {
+      let script = "(function(r){'use strict';function pe(h){var b=document.createElement('div');b.innerHTML=h;return b.firstElementChild;}function applySseSnapshot(id,h){var c=document.getElementById(id);if(!c)return false;var n=pe(h);if(!n||n.id!==id)return false;var ci=Number(c.dataset.roomInstance||0),cv=Number(c.dataset.roomVersion||0),ni=Number(n.dataset.roomInstance||0),nv=Number(n.dataset.roomVersion||0);if(ni!==ci||nv>cv){c.replaceWith(n);return true;}return false;}function connectSse(u,ev,id){if(!r.EventSource)return null;var es=new r.EventSource(u);es.addEventListener(ev||'members',function(e){applySseSnapshot(id||'room-members',e.data);});return es;}function connectLive(u,o){o=o||{};var ws=null,g=0,lv=0,cl=false,rm=o.retryMs||500;function send(e,p){if(!ws||ws.readyState!==1)return false;ws.send(JSON.stringify(Object.assign({event:e},p||{})));return true;}function ap(m){if(!m||typeof m.op!=='string')return;var v=Number(m.version||0);if(m.op==='reset'){lv=v;var e=document.getElementById(m.target),n=pe(m.html||'');if(e&&n)e.replaceWith(n);return;}if(v<=lv)return;if(lv>0&&v>lv+1){send('reset',{});return;}var t=document.getElementById(m.target);if(!t){send('reset',{});return;}if(m.op==='replace'){var x=pe(m.html||'');if(x)t.replaceWith(x);}else if(m.op==='append'){var b=document.createElement('div');b.innerHTML=m.html||'';while(b.firstChild)t.appendChild(b.firstChild);}else if(m.op==='remove'){t.remove();}lv=v;}function open(){if(cl||!r.WebSocket)return;g+=1;var mg=g;lv=0;var s=new r.WebSocket(u);ws=s;s.onmessage=function(e){if(mg!==g)return;try{ap(JSON.parse(e.data));}catch(_){}};s.onclose=function(){if(mg!==g||cl)return;r.setTimeout(open,rm);};}open();return{send:send,close:function(){cl=true;if(ws)ws.close();},applyPatch:ap};}r.WingsLive={applySseSnapshot:applySseSnapshot,connectSse:connectSse,connectLive:connectLive};})(typeof window!=='undefined'?window:globalThis);"
+      self.tell(do_send_http(conn, js_response(200, script)))
+      return
+    }
+    let segs = path_segments(req.path)
+    let sid = parse_cookies(req.headers.get("cookie") ?? "").get("wings_sid") ?? ""
+    var s0 = ""
+    var s1 = ""
+    var s2 = ""
+    var i = 0
+    for seg in segs {
+      if i == 0 { s0 = seg }
+      else if i == 1 { s1 = seg }
+      else if i == 2 { s2 = seg }
+      i += 1
+    }
+
+    if segs.len() == 0 || (segs.len() == 1 && s0 == "rooms") {
+      if req.method == "GET" {
+        let p = PendingHttp {
+          req: req, session: null, room_id: 0, action: "index",
+          form: #{}, htmx: false, opts: MemberViewOptions { filter: "", page: 1, page_size: 32 },
+          notice: notice_from_query(req.query), is_error: false,
+        }
+        pending_http = pending_http.set(conn, p)
+        let _ = sess.ask(lookup(sid), timeout: 5s, then: on_session_ready(conn))
+        return
+      }
+      if req.method == "POST" && segs.len() == 1 && s0 == "rooms" {
+        let form = parse_form(req.body.try_to_str() ?? "")
+        let p = PendingHttp {
+          req: req, session: null, room_id: 0, action: "create_room",
+          form: form, htmx: is_htmx_request(req), opts: MemberViewOptions { filter: "", page: 1, page_size: 32 },
+          notice: "", is_error: false,
+        }
+        pending_http = pending_http.set(conn, p)
+        let _ = sess.ask(lookup(sid), timeout: 5s, then: on_session_ready(conn))
+        return
+      }
+      self.tell(do_send_error(conn, 405, "Method Not Allowed", "Unsupported method."))
+      return
+    }
+
+    if s0 == "rooms" && segs.len() >= 2 {
+      let rid = int::parse(s1) else {
+        self.tell(do_send_error(conn, 400, "Bad Request", "Room ID must be an integer."))
+        return
+      }
+      if rid <= 0 {
+        self.tell(do_send_error(conn, 400, "Bad Request", "Room ID must be positive."))
+        return
+      }
+      if segs.len() == 2 && req.method == "GET" {
+        let notice = notice_from_query(req.query)
+        let is_err = notice == "Room is full"
+        let p = PendingHttp {
+          req: req, session: null, room_id: rid, action: "room_get",
+          form: #{}, htmx: is_htmx_request(req), opts: parse_view_opts(req.query),
+          notice: notice, is_error: is_err,
+        }
+        pending_http = pending_http.set(conn, p)
+        let _ = sess.ask(lookup(sid), timeout: 5s, then: on_session_ready(conn))
+        return
+      }
+      if segs.len() == 3 && req.method == "POST" && (s2 == "join" || s2 == "leave") {
+        let form = parse_form(req.body.try_to_str() ?? "")
+        let p = PendingHttp {
+          req: req, session: null, room_id: rid, action: s2,
+          form: form, htmx: is_htmx_request(req), opts: parse_view_opts(req.query),
+          notice: "", is_error: false,
+        }
+        pending_http = pending_http.set(conn, p)
+        let _ = sess.ask(lookup(sid), timeout: 5s, then: on_session_ready(conn))
+        return
+      }
+      if segs.len() == 3 && req.method == "GET" && s2 == "events" {
+        let p = PendingHttp {
+          req: req, session: null, room_id: rid, action: "sse",
+          form: #{}, htmx: false, opts: MemberViewOptions { filter: "", page: 1, page_size: 32 },
+          notice: "", is_error: false,
+        }
+        pending_http = pending_http.set(conn, p)
+        let _ = sess.ask(lookup(sid), timeout: 5s, then: on_session_ready(conn))
+        return
+      }
+      if segs.len() == 3 && req.method == "GET" && s2 == "live" {
+        let p = PendingHttp {
+          req: req, session: null, room_id: rid, action: "ws",
+          form: #{}, htmx: false, opts: MemberViewOptions { filter: "", page: 1, page_size: 32 },
+          notice: "", is_error: false,
+        }
+        pending_http = pending_http.set(conn, p)
+        let _ = sess.ask(lookup(sid), timeout: 5s, then: on_session_ready(conn))
+        return
+      }
+    }
+
+    self.tell(do_send_error(conn, 404, "Not Found", "Route not found."))
+  }
+
+  on reply on_session_ready(_id: req, conn: int, res: Reply<Session?>) {
+    let p = pending_http.get(conn) else {
+      self.tell(do_close_conn(conn))
+      return
+    }
+    let session = match res {
+      Reply::Ok(s) => s,
+      _ => {
+        self.tell(do_send_error(conn, 503, "Service Unavailable", "Session lookup failed."))
+        return
+      }
+    }
+    if p.action == "index" {
+      pending_http = pending_http.set(conn, PendingHttp { session: session, ..p })
+      let _ = reg.ask(list_rooms(), timeout: 5s, then: on_rooms_listed(conn))
+      return
+    }
+    if p.action == "create_room" {
+      let user = session else {
+        self.tell(do_send_error(conn, 401, "Unauthorized", "Valid session required."))
+        return
+      }
+      let csrf = p.form.get("csrf_token") ?? ""
+      if !check_csrf(user, csrf) {
+        self.tell(do_send_error(conn, 403, "Forbidden", "Invalid CSRF token."))
+        return
+      }
+      let rid = int::parse(p.form.get("room_id") ?? "0") ?? 0
+      let cap = int::parse(p.form.get("capacity") ?? "8") ?? 8
+      pending_http = pending_http.set(conn, PendingHttp { session: user, room_id: rid, ..p })
+      let _ = reg.ask(create(rid, cap, cfg.room_idle_ms), timeout: 5s, then: on_room_created(conn))
+      return
+    }
+    if p.action == "room_get" {
+      pending_http = pending_http.set(conn, PendingHttp { session: session, ..p })
+      let _ = reg.ask(lookup(p.room_id), timeout: 5s, then: on_room_lookup(conn))
+      return
+    }
+    if p.action == "join" || p.action == "leave" {
+      let user = session else {
+        self.tell(do_send_error(conn, 401, "Unauthorized", "Valid session required."))
+        return
+      }
+      let csrf = p.form.get("csrf_token") ?? (p.req.headers.get("x-csrf-token") ?? "")
+      if !check_csrf(user, csrf) {
+        self.tell(do_send_error(conn, 403, "Forbidden", "Invalid CSRF token."))
+        return
+      }
+      if p.action == "join" && !user.can_join {
+        self.tell(do_send_error(conn, 403, "Forbidden", "Session does not permit joining rooms."))
+        return
+      }
+      if p.action == "leave" && !user.can_leave {
+        self.tell(do_send_error(conn, 403, "Forbidden", "Session does not permit leaving rooms."))
+        return
+      }
+      pending_http = pending_http.set(conn, PendingHttp { session: user, ..p })
+      let _ = reg.ask(lookup(p.room_id), timeout: 5s, then: on_room_lookup(conn))
+      return
+    }
+    if p.action == "sse" {
+      let user = session else {
+        self.tell(do_send_error(conn, 401, "Unauthorized", "Valid session required for SSE."))
+        return
+      }
+      pending_http = pending_http.set(conn, PendingHttp { session: user, ..p })
+      let _ = reg.ask(lookup(p.room_id), timeout: 5s, then: on_room_lookup(conn))
+      return
+    }
+    if p.action == "ws" {
+      let user = session else {
+        self.tell(do_send_error(conn, 401, "Unauthorized", "Valid session required for LiveView."))
+        return
+      }
+      let origin = p.req.headers.get("origin") ?? ""
+      let host = p.req.headers.get("host") ?? ""
+      if !check_origin(origin, host) {
+        self.tell(do_send_error(conn, 403, "Forbidden", "Invalid WebSocket Origin."))
+        return
+      }
+      let upg = p.req.headers.get("upgrade") ?? ""
+      let conn_hdr = p.req.headers.get("connection") ?? ""
+      let ws_key = p.req.headers.get("sec-websocket-key") ?? ""
+      let ws_ver = p.req.headers.get("sec-websocket-version") ?? ""
+      if upg.to_lowercase() != "websocket" || !header_contains_token(conn_hdr, "upgrade") || ws_key == "" || ws_ver != "13" {
+        self.tell(do_send_error(conn, 400, "Bad Request", "Invalid WebSocket upgrade headers."))
+        return
+      }
+      pending_http = pending_http.set(conn, PendingHttp { session: user, ..p })
+      let _ = reg.ask(lookup(p.room_id), timeout: 5s, then: on_room_lookup(conn))
+      return
+    }
+    self.tell(do_send_error(conn, 404, "Not Found", "Unknown route."))
+  }
+
+  on reply on_rooms_listed(_id: req, conn: int, res: Reply<str>) {
+    let p = pending_http.get(conn) else {
+      self.tell(do_close_conn(conn))
+      return
+    }
+    let rooms_json = match res {
+      Reply::Ok(items) => items,
+      _ => {
+        self.tell(do_send_error(conn, 503, "Service Unavailable", "Could not list rooms."))
+        return
+      }
+    }
+    let uname = if let s = p.session { s.username } else { "guest" }
+    let csrf = if let s = p.session { s.csrf_token } else { "" }
+    let html = html_render(render_rooms_index(rooms_json, uname, csrf, p.notice, p.is_error))
+    self.tell(do_send_http(conn, html_response(200, html, "")))
+  }
+
+  on reply on_room_created(_id: req, conn: int, res: Reply<str>) {
+    let p = pending_http.get(conn) else {
+      self.tell(do_close_conn(conn))
+      return
+    }
+    let status = match res {
+      Reply::Ok(s) => s,
+      _ => {
+        self.tell(do_send_error(conn, 503, "Service Unavailable", "Room creation timed out."))
+        return
+      }
+    }
+    if status == "created" {
+      self.tell(do_send_http(conn, redirect_303(f"/rooms/{p.room_id}?notice=created", "")))
+    } else {
+      self.tell(do_send_http(conn, redirect_303(f"/rooms?notice={status}", "")))
+    }
+  }
+
+  on reply on_room_lookup(_id: req, conn: int, res: Reply<RoomLookup>) {
+    let p = pending_http.get(conn) else {
+      self.tell(do_close_conn(conn))
+      return
+    }
+    let lookup = match res {
+      Reply::Ok(l) => l,
+      _ => {
+        self.tell(do_send_error(conn, 503, "Service Unavailable", "Registry lookup failed."))
+        return
+      }
+    }
+    let room = lookup.room else {
+      self.tell(do_send_error(conn, 404, "Room Not Found", f"Room {p.room_id} does not exist."))
+      return
+    }
+    if p.action == "room_get" {
+      let _ = room.ask(snapshot(), timeout: 5s, then: on_room_snapshot(conn))
+      return
+    }
+    if p.action == "join" {
+      let user = p.session else {
+        self.tell(do_send_error(conn, 401, "Unauthorized", "Missing session."))
+        return
+      }
+      let raw_name = p.form.get("display_name") ?? user.username
+      let name = if raw_name.trim() == "" { user.username } else { raw_name }
+      let _ = room.ask(join(user.user_id, name), timeout: 5s, then: on_room_mutated(conn))
+      return
+    }
+    if p.action == "leave" {
+      let user = p.session else {
+        self.tell(do_send_error(conn, 401, "Unauthorized", "Missing session."))
+        return
+      }
+      let _ = room.ask(leave(user.user_id), timeout: 5s, then: on_room_mutated(conn))
+      return
+    }
+    if p.action == "sse" {
+      pending_http = pending_http.remove(conn)
+      sse_conns = sse_conns.set(conn, SseConn {
+        room_id: p.room_id,
+        room: room,
+        last_version: 0,
+        last_instance: lookup.instance_id,
+        queue: sse_pending_new(cfg.sse_max_pending),
+        blocked: false,
+      })
+      let _ = hostcall_async("io.tcp.listen", <<4:u8, conn:i64be, sse_headers():bytes>>, 5s, then: on_sse_opened(conn))
+      return
+    }
+    if p.action == "ws" {
+      let user = p.session else {
+        self.tell(do_send_error(conn, 401, "Unauthorized", "Missing session."))
+        return
+      }
+      let ws_key = p.req.headers.get("sec-websocket-key") ?? ""
+      let accept = accept_key(ws_key)
+      let view = spawn LiveView()
+      view.tell(start(room, p.room_id, user.user_id, user.username, user.can_join, user.can_leave))
+      pending_http = pending_http.remove(conn)
+      ws_conns = ws_conns.set(conn, WsConn {
+        room_id: p.room_id,
+        view: view,
+        recv_buf: b"",
+        write_head: b"",
+        write_tail: b"",
+        blocked: false,
+        closing: false,
+      })
+      let _ = hostcall_async("io.tcp.listen", <<4:u8, conn:i64be, ws_upgrade_response(accept):bytes>>, 5s, then: on_ws_upgraded(conn))
+      return
+    }
+    self.tell(do_send_error(conn, 404, "Not Found", "Unknown action."))
+  }
+
+  on reply on_room_snapshot(_id: req, conn: int, res: Reply<RoomSnapshot>) {
+    let p = pending_http.get(conn) else {
+      self.tell(do_close_conn(conn))
+      return
+    }
+    let snap = match res {
+      Reply::Ok(s) => s,
+      _ => {
+        self.tell(do_send_error(conn, 504, "Gateway Timeout", "Timed out reading room state."))
+        return
+      }
+    }
+    if p.htmx {
+      let frag = html_render(render_member_list(snap, p.opts))
+      self.tell(do_send_http(conn, html_response(200, frag, "")))
+      return
+    }
+    let uname = if let s = p.session { s.username } else { "guest" }
+    let csrf = if let s = p.session { s.csrf_token } else { "" }
+    let back_href = p.form.get("back") ?? "/rooms"
+    let html = html_render(render_room_page(snap, uname, csrf, p.notice, p.is_error, back_href, p.opts))
+    self.tell(do_send_http(conn, html_response(200, html, "")))
+  }
+
+  on reply on_room_mutated(_id: req, conn: int, res: Reply<RoomMutation>) {
+    let p = pending_http.get(conn) else {
+      self.tell(do_close_conn(conn))
+      return
+    }
+    let mut_res = match res {
+      Reply::Ok(m) => m,
+      _ => {
+        self.tell(do_send_error(conn, 504, "Gateway Timeout", "Write timed out; refresh to verify membership before retrying."))
+        return
+      }
+    }
+    if p.htmx {
+      let snap = RoomSnapshot {
+        room_id: mut_res.room_id,
+        instance_id: mut_res.instance_id,
+        version: mut_res.version,
+        capacity: mut_res.capacity,
+        member_count: mut_res.member_count,
+        members_json: mut_res.members_json,
+      }
+      let frag = html_render(render_member_list(snap, p.opts))
+      let hdr = f"X-Room-Status: {mut_res.status}\r\nX-Room-Instance: {mut_res.instance_id}\r\nX-Room-Version: {mut_res.version}\r\n"
+      self.tell(do_send_http(conn, html_response(200, frag, hdr)))
+      return
+    }
+    self.tell(do_send_http(conn, redirect_303(f"/rooms/{p.room_id}?notice={mut_res.status}", "")))
+  }
+
+  on reply on_http_written(_id: req, conn: int, _res: Reply<bytes>) {
+    self.tell(do_close_conn(conn))
+  }
+
+  // --- Mode B+: SSE subscription, latest-snapshot coalescing, and slow-client eviction ---
+
+  on reply on_sse_opened(_id: req, conn: int, res: Reply<bytes>) {
+    let sc = sse_conns.get(conn) else { return }
+    match res {
+      Reply::Ok(body) => {
+        if body.len() >= 9 && body.at(0) == 0 {
+          let _ = hostcall_async("io.tcp.listen", <<9:u8, conn:i64be, b"on_sse_tcp">>, 5s, then: on_sse_subscribed(conn))
+          let w = sc.room.ask(watch(0), timeout: 25s, then: on_sse_watch(conn))
+          sse_watch_reqs = sse_watch_reqs.set(conn, w)
+        } else {
+          self.tell(do_drop_sse(conn, false))
+        }
+      }
+      _ => { self.tell(do_drop_sse(conn, false)) }
+    }
+  }
+
+  on reply on_sse_subscribed(_id: req, conn: int, res: Reply<bytes>) {
+    match res {
+      Reply::Ok(body) => {
+        if body.len() < 9 || body.at(0) != 0 {
+          self.tell(do_drop_sse(conn, false))
+        }
+      }
+      _ => { self.tell(do_drop_sse(conn, false)) }
+    }
+  }
+
+  on on_sse_tcp(frame: bytes) {
+    if frame.len() >= 9 && frame.at(0) != 0 {
+      let conn = frame.i64_at(1)
+      self.tell(do_drop_sse(conn, false))
+    }
+  }
+
+  on reply on_sse_watch(_id: req, conn: int, res: Reply<str>) {
+    sse_watch_reqs = sse_watch_reqs.remove(conn)
+    let sc = sse_conns.get(conn) else { return }
+    match res {
+      Reply::Ok(raw) => {
+        let snap = decode_snapshot(raw) else {
+          self.tell(do_drop_sse(conn, false))
+          return
+        }
+        let html = html_render(render_member_list(snap, MemberViewOptions { filter: "", page: 1, page_size: 32 }))
+        let ev_id = f"{snap.instance_id}-{snap.version}"
+        let frame = format_event("members", ev_id, html)
+        match sse_enqueue(sc.queue, frame) {
+          SseEnqueue::Overflow => {
+            self.tell(do_drop_sse(conn, true))
+            return
+          }
+          SseEnqueue::Coalesced(next_q) => {
+            let w = sc.room.ask(watch(snap.version), timeout: 25s, then: on_sse_watch(conn))
+            sse_watch_reqs = sse_watch_reqs.set(conn, w)
+            sse_conns = sse_conns.set(conn, SseConn {
+              last_version: snap.version,
+              last_instance: snap.instance_id,
+              queue: next_q,
+              ..sc
+            })
+          }
+          SseEnqueue::SendNow(next_q, to_send) => {
+            let w = sc.room.ask(watch(snap.version), timeout: 25s, then: on_sse_watch(conn))
+            sse_watch_reqs = sse_watch_reqs.set(conn, w)
+            sse_conns = sse_conns.set(conn, SseConn {
+              last_version: snap.version,
+              last_instance: snap.instance_id,
+              queue: next_q,
+              ..sc
+            })
+            let _ = hostcall_async("io.tcp.listen", <<4:u8, conn:i64be, to_send:bytes>>, 5s, then: on_sse_written(conn))
+          }
+        }
+      }
+      Reply::Timeout => {
+        let w = sc.room.ask(watch(sc.last_version), timeout: 25s, then: on_sse_watch(conn))
+        sse_watch_reqs = sse_watch_reqs.set(conn, w)
+      }
+      _ => {
+        self.tell(do_drop_sse(conn, false))
+      }
+    }
+  }
+
+  on reply on_sse_written(_id: req, conn: int, res: Reply<bytes>) {
+    let sc = sse_conns.get(conn) else { return }
+    match res {
+      Reply::Ok(body) => {
+        if body.len() < 9 {
+          self.tell(do_drop_sse(conn, false))
+          return
+        }
+        let st = body.at(0)
+        if st == 0 {
+          match sse_on_written(sc.queue) {
+            SseEnqueue::SendNow(next_q, to_send) => {
+              sse_conns = sse_conns.set(conn, SseConn { queue: next_q, ..sc })
+              let _ = hostcall_async("io.tcp.listen", <<4:u8, conn:i64be, to_send:bytes>>, 5s, then: on_sse_written(conn))
+            }
+            SseEnqueue::Coalesced(next_q) => {
+              sse_conns = sse_conns.set(conn, SseConn { queue: next_q, ..sc })
+            }
+            SseEnqueue::Overflow => { self.tell(do_drop_sse(conn, true)) }
+          }
+        } else if st == 2 {
+          if !sc.blocked {
+            sse_conns = sse_conns.set(conn, SseConn { blocked: true, ..sc })
+            let _ = hostcall_async("io.tcp.listen", <<5:u8, conn:i64be>>, 5s, then: on_sse_writable(conn))
+          }
+        } else {
+          self.tell(do_drop_sse(conn, false))
+        }
+      }
+      _ => { self.tell(do_drop_sse(conn, false)) }
+    }
+  }
+
+  on reply on_sse_writable(_id: req, conn: int, res: Reply<bytes>) {
+    let sc = sse_conns.get(conn) else { return }
+    sse_conns = sse_conns.set(conn, SseConn { blocked: false, ..sc })
+    match res {
+      Reply::Ok(body) => {
+        if body.len() >= 9 && body.at(0) == 0 {
+          if sc.queue.inflight.len() > 0 {
+            let _ = hostcall_async("io.tcp.listen", <<4:u8, conn:i64be, sc.queue.inflight:bytes>>, 5s, then: on_sse_written(conn))
+          }
+        } else {
+          self.tell(do_drop_sse(conn, true))
+        }
+      }
+      _ => { self.tell(do_drop_sse(conn, true)) }
+    }
+  }
+
+  // --- Mode C: WebSocket LiveView connection owner ---
+
+  on do_ws_write(conn: int, data: bytes, close_after: bool) {
+    let wc = ws_conns.get(conn) else { return }
+    if wc.closing { return }
+    let queued = wc.write_head.len() + wc.write_tail.len()
+    if queued + data.len() > MAX_WS_WRITE_BUF {
+      self.tell(do_drop_ws(conn))
+      return
+    }
+    if wc.write_head.len() == 0 {
+      ws_conns = ws_conns.set(conn, WsConn { write_head: data, write_tail: b"", closing: close_after, ..wc })
+      let _ = hostcall_async("io.tcp.listen", <<4:u8, conn:i64be, data:bytes>>, 5s, then: on_ws_written(conn))
+    } else {
+      ws_conns = ws_conns.set(conn, WsConn { write_tail: wc.write_tail + data, closing: close_after, ..wc })
+    }
+  }
+
+  on reply on_ws_upgraded(_id: req, conn: int, res: Reply<bytes>) {
+    let wc = ws_conns.get(conn) else { return }
+    match res {
+      Reply::Ok(body) => {
+        if body.len() >= 9 && body.at(0) == 0 {
+          let _ = hostcall_async("io.tcp.listen", <<9:u8, conn:i64be, b"on_ws_tcp">>, 5s, then: on_ws_subscribed(conn))
+          let preq = wc.view.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
+          ws_patch_reqs = ws_patch_reqs.set(conn, preq)
+        } else {
+          self.tell(do_drop_ws(conn))
+        }
+      }
+      _ => { self.tell(do_drop_ws(conn)) }
+    }
+  }
+
+  on reply on_ws_subscribed(_id: req, conn: int, res: Reply<bytes>) {
+    match res {
+      Reply::Ok(body) => {
+        if body.len() < 9 || body.at(0) != 0 {
+          self.tell(do_drop_ws(conn))
+        }
+      }
+      _ => { self.tell(do_drop_ws(conn)) }
+    }
+  }
+
+  on reply on_ws_patch(_id: req, conn: int, res: Reply<str>) {
+    ws_patch_reqs = ws_patch_reqs.remove(conn)
+    let wc = ws_conns.get(conn) else { return }
+    match res {
+      Reply::Ok(patch_json) => {
+        self.tell(do_ws_write(conn, encode_text(patch_json), false))
+        let preq = wc.view.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
+        ws_patch_reqs = ws_patch_reqs.set(conn, preq)
+      }
+      Reply::Timeout => {
+        let preq = wc.view.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
+        ws_patch_reqs = ws_patch_reqs.set(conn, preq)
+      }
+      _ => { self.tell(do_drop_ws(conn)) }
+    }
+  }
+
+  on on_ws_tcp(frame: bytes) {
+    let <<status:u8, conn:i64be, chunk:bytes>> = frame else { return }
+    if status != 0 {
+      self.tell(do_drop_ws(conn))
+      return
+    }
+    let wc = ws_conns.get(conn) else { return }
+    if wc.closing { return }
+    let buf = if wc.recv_buf.len() == 0 { chunk } else { wc.recv_buf + chunk }
+    if buf.len() > MAX_READ_BUF {
+      self.tell(do_drop_ws(conn))
+      return
+    }
+    var offset = 0
+    var should_close = false
+    var replies = b""
+    while offset < buf.len() {
+      match decode_client_frame(buf, offset) {
+        DecodeResult::Incomplete => { break }
+        DecodeResult::ProtocolError => {
+          self.tell(do_drop_ws(conn))
+          return
+        }
+        DecodeResult::Frame(opcode, payload, next_off) => {
+          offset = next_off
+          if opcode == 8 {
+            replies = replies + encode_close()
+            should_close = true
+            break
+          } else if opcode == 9 {
+            replies = replies + encode_pong(payload)
+          } else if opcode == 10 {
+            // Pong frame: ignore
+          } else if opcode == 1 {
+            if let text = payload.try_to_str() {
+              let _ = wc.view.try_tell(handle_event(text))
+            } else {
+              self.tell(do_drop_ws(conn))
+              return
+            }
+          } else {
+            self.tell(do_drop_ws(conn))
+            return
+          }
+        }
+      }
+    }
+    let rem = if should_close || offset == buf.len() { b"" } else { buf[offset..] }
+    ws_conns = ws_conns.set(conn, WsConn { recv_buf: rem, ..wc })
+    if replies.len() > 0 {
+      self.tell(do_ws_write(conn, replies, should_close))
+    } else if should_close {
+      self.tell(do_drop_ws(conn))
+    }
+  }
+
+  on reply on_ws_written(_id: req, conn: int, res: Reply<bytes>) {
+    let wc = ws_conns.get(conn) else { return }
+    match res {
+      Reply::Ok(body) => {
+        if body.len() < 9 {
+          self.tell(do_drop_ws(conn))
+          return
+        }
+        let st = body.at(0)
+        if st == 2 {
+          if !wc.blocked {
+            ws_conns = ws_conns.set(conn, WsConn { blocked: true, ..wc })
+            let _ = hostcall_async("io.tcp.listen", <<5:u8, conn:i64be>>, 5s, then: on_ws_writable(conn))
+          }
+          return
+        }
+        if st == 0 {
+          if wc.write_tail.len() == 0 {
+            ws_conns = ws_conns.set(conn, WsConn { write_head: b"", ..wc })
+            if wc.closing { self.tell(do_drop_ws(conn)) }
+          } else {
+            let next_head = wc.write_tail
+            ws_conns = ws_conns.set(conn, WsConn { write_head: next_head, write_tail: b"", ..wc })
+            let _ = hostcall_async("io.tcp.listen", <<4:u8, conn:i64be, next_head:bytes>>, 5s, then: on_ws_written(conn))
+          }
+          return
+        }
+        self.tell(do_drop_ws(conn))
+      }
+      _ => { self.tell(do_drop_ws(conn)) }
+    }
+  }
+
+  on reply on_ws_writable(_id: req, conn: int, res: Reply<bytes>) {
+    let wc = ws_conns.get(conn) else { return }
+    ws_conns = ws_conns.set(conn, WsConn { blocked: false, ..wc })
+    match res {
+      Reply::Ok(body) => {
+        if body.len() >= 9 && body.at(0) == 0 && wc.write_head.len() > 0 {
+          let _ = hostcall_async("io.tcp.listen", <<4:u8, conn:i64be, wc.write_head:bytes>>, 5s, then: on_ws_written(conn))
+          return
+        }
+        self.tell(do_drop_ws(conn))
+      }
+      _ => { self.tell(do_drop_ws(conn)) }
+    }
+  }
+
+  on reply on_closed(_id: req, _res: Reply<bytes>) {}
+
+  pub on stats -> [int] {
+    [cfg.http_requests, sse_conns.len(), cfg.sse_evictions, ws_conns.len(), cfg.ws_closed, cfg.errors]
+  }
+
+  pub on stop_server {
+    if cfg.listener != 0 {
+      let _ = hostcall_async("io.tcp.listen", <<8:u8, cfg.listener:i64be>>, 5s, then: on_closed)
+      cfg = ShardCfg { listener: 0, ..cfg }
+    }
+    for (_conn, w) in sse_watch_reqs {
+      w.cancel()
+    }
+    sse_watch_reqs = #{}
+    for (conn, _sc) in sse_conns {
+      let _ = hostcall_async("io.tcp.listen", <<7:u8, conn:i64be>>, 5s, then: on_closed)
+    }
+    sse_conns = #{}
+    for (_conn, p) in ws_patch_reqs {
+      p.cancel()
+    }
+    ws_patch_reqs = #{}
+    for (conn, wc) in ws_conns {
+      let _ = wc.view.try_tell(close)
+      let _ = hostcall_async("io.tcp.listen", <<7:u8, conn:i64be>>, 5s, then: on_closed)
+    }
+    ws_conns = #{}
+  }
+}
+
+actor Server {
+  state registry: pid<RoomRegistry>? = null
+  state sessions: pid<SessionStore>? = null
+  state shard: pid<HttpShard>? = null
+  state bound_port = 0
+  state room_idle_ms = DEFAULT_ROOM_IDLE_MS
+  state next_call_id = 1
+  state str_callers: map<int, ReplyTo<str>> = #{}
+  state bool_callers: map<int, ReplyTo<bool>> = #{}
+  state stats_callers: map<int, ReplyTo<[int]>> = #{}
+
+  pub on start(addr: str) -> bool {
+    if registry == null { registry = spawn RoomRegistry() }
+    if sessions == null { sessions = spawn SessionStore() }
+    let reg = registry else { return false }
+    let sess = sessions else { return false }
+    if shard == null {
+      let s = spawn HttpShard(self, reg, sess)
+      shard = s
+      s.tell(start(addr, DEFAULT_READ_TIMEOUT_MS, DEFAULT_SSE_MAX_PENDING, room_idle_ms))
+    }
+    true
+  }
+
+  pub on start_with_config(addr: str, read_timeout_ms: int, sse_max_pending: int, idle_ms: int) -> bool {
+    if idle_ms > 0 { room_idle_ms = idle_ms }
+    if registry == null { registry = spawn RoomRegistry() }
+    if sessions == null { sessions = spawn SessionStore() }
+    let reg = registry else { return false }
+    let sess = sessions else { return false }
+    if shard == null {
+      let s = spawn HttpShard(self, reg, sess)
+      shard = s
+      s.tell(start(addr, read_timeout_ms, sse_max_pending, room_idle_ms))
+    }
+    true
+  }
+
+  pub on register_port(p: int) {
+    bound_port = p
+  }
+
+  pub on port -> int => bound_port
+
+  pub on create_room(room_id: int, capacity: int) -> str {
+    if registry == null { registry = spawn RoomRegistry() }
+    let reg = registry else { return "error" }
+    let cid = next_call_id
+    next_call_id += 1
+    let h = defer_reply()
+    str_callers = str_callers.set(cid, h)
+    let _ = reg.ask(create(room_id, capacity, room_idle_ms), timeout: 5s, then: on_str_reply(cid))
+    h
+  }
+
+  pub on close_room(room_id: int) -> bool {
+    if registry == null { registry = spawn RoomRegistry() }
+    let reg = registry else { return false }
+    let cid = next_call_id
+    next_call_id += 1
+    let h = defer_reply()
+    bool_callers = bool_callers.set(cid, h)
+    let _ = reg.ask(close_room(room_id), timeout: 5s, then: on_bool_reply(cid))
+    h
+  }
+
+  pub on create_session(session_id: str, user_id: int, username: str, csrf_token: str, can_join: bool, can_leave: bool, ttl_ms: int) -> str {
+    if sessions == null { sessions = spawn SessionStore() }
+    let sess = sessions else { return "error" }
+    let cid = next_call_id
+    next_call_id += 1
+    let h = defer_reply()
+    str_callers = str_callers.set(cid, h)
+    let _ = sess.ask(create(session_id, user_id, username, csrf_token, can_join, can_leave, ttl_ms), timeout: 5s, then: on_str_reply(cid))
+    h
+  }
+
+  pub on revoke_session(session_id: str) -> bool {
+    if sessions == null { sessions = spawn SessionStore() }
+    let sess = sessions else { return false }
+    let cid = next_call_id
+    next_call_id += 1
+    let h = defer_reply()
+    bool_callers = bool_callers.set(cid, h)
+    let _ = sess.ask(revoke(session_id), timeout: 5s, then: on_bool_reply(cid))
+    h
+  }
+
+  pub on stats -> [int] {
+    let s = shard else { return [0, 0, 0, 0, 0, 0] }
+    let cid = next_call_id
+    next_call_id += 1
+    let h = defer_reply()
+    stats_callers = stats_callers.set(cid, h)
+    let _ = s.ask(stats(), timeout: 5s, then: on_stats_reply(cid))
+    h
+  }
+
+  pub on stop {
+    if let s = shard {
+      s.tell(stop_server)
+    }
+  }
+
+  on reply on_str_reply(_id: req, cid: int, res: Reply<str>) {
+    let caller = str_callers.get(cid) else { return }
+    str_callers = str_callers.remove(cid)
+    let val = match res { Reply::Ok(v) => v, _ => "error" }
+    let _ = caller.reply(val)
+  }
+
+  on reply on_bool_reply(_id: req, cid: int, res: Reply<bool>) {
+    let caller = bool_callers.get(cid) else { return }
+    bool_callers = bool_callers.remove(cid)
+    let val = match res { Reply::Ok(v) => v, _ => false }
+    let _ = caller.reply(val)
+  }
+
+  on reply on_stats_reply(_id: req, cid: int, res: Reply<[int]>) {
+    let caller = stats_callers.get(cid) else { return }
+    stats_callers = stats_callers.remove(cid)
+    let val = match res { Reply::Ok(v) => v, _ => [0, 0, 0, 0, 0, 0] }
+    let _ = caller.reply(val)
+  }
+}
