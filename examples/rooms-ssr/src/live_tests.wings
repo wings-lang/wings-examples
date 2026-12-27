@@ -1,0 +1,35 @@
+import "./room" { RoomSnapshot }
+import "./components" { MemberViewOptions, render_live }
+import "@live" { mount, Outbox }
+
+actor Scenario {
+  state done: ReplyTo<bool>? = null
+
+  pub on run -> bool {
+    let snap = RoomSnapshot { room_id: 1, instance_id: 1, version: 1, capacity: 4, member_count: 0, members_json: "[]" }
+    let opts = MemberViewOptions { filter: "", page: 1, page_size: 32 }
+    let first = render_live(mount("room-panel"), snap, opts, "", false, false)
+    let output = spawn Outbox()
+    output.monitor(output_down)
+    output.tell(attach(self))
+    output.tell(publish(first.payload))
+    let _ = output.ask(next_patch(), timeout: 3s, then: received)
+    let waiter = defer_reply()
+    done = waiter
+    waiter
+  }
+
+  on down output_down(_dead: pid<Outbox>, reason: ExitReason) {
+    if let ExitReason::Fault(detail) = reason { fail(detail) }
+    fail("outbox stopped")
+  }
+
+  on reply received(_id: req, result: Reply<str>) {
+    if let Reply::Ok(raw) = result {
+      let waiter = done else { fail("no test caller") }
+      let _ = waiter.reply(raw.contains("room-panel") && raw.contains("No members"))
+    }
+  }
+}
+
+test "empty room publishes the first live snapshot" { run_actor(Scenario) }

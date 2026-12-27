@@ -29,6 +29,12 @@ import urllib.parse
 
 import aot_support as aot
 
+ROOMS_OPTIONS = [
+    "--workers", "2", "--host-io", "io.tcp.listen,clock.now_ms",
+    "--heap-records", "1024", "--spawn-heap", "LiveView=1024",
+    "--spawn-heap", "Room=512", "--spawn-heap", "SessionStore=512",
+]
+
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -246,10 +252,51 @@ def extract_attr(html, name):
     return m.group(1)
 
 
+def ops_for(message, kind):
+    return [item for item in message["ops"] if item["op"] == kind]
+
+
+def verify_full_room(proc, port):
+    assert rpc(proc, "create_room", [99, 32])["reply"] == "created"
+    for uid in range(1, 33):
+        sid = f"full-{uid}"
+        session = [sid, uid, f"Member{uid}", "demo", True, True, 3600000]
+        assert rpc(proc, "create_session", session)["reply"] == sid
+        status, headers, _ = http_req(
+            port, "POST", "/rooms/99/join", headers={"Cookie": f"wings_sid={sid}", "HX-Request": "true"}, body="csrf_token=demo"
+        )
+        assert status == 200 and headers["x-room-status"] == "joined", (uid, status)
+    status, sock, buf = ws_connect(port, "/rooms/99/live", "full-1")
+    assert status == 101
+    try:
+        first, buf = ws_recv_json(sock, buf)
+        assert first["html"].count("data-user-id") == 32
+        for value, expected in [("missing", 0), ("", 32), ("member2", 11), ("member1", 11), ("", 32)]:
+            ws_send_text(sock, {"event": "set_filter", "params": {"filter": value}})
+            change, buf = ws_recv_json(sock, buf)
+            assert change["ops"] and not ops_for(change, "replace"), change
+            ws_send_text(sock, {"event": "reset"})
+            reset, buf = ws_recv_json(sock, buf)
+            assert reset["html"].count("data-user-id") == expected
+    finally:
+        sock.close()
+
+
+def mutation(sock, buf, expected):
+    first, buf = ws_recv_json(sock, buf)
+    ops = first["ops"][:]
+    if not any(item["target"] == "room-status" for item in ops):
+        second, buf = ws_recv_json(sock, buf)
+        assert second["version"] == first["version"] + 1
+        ops.extend(second["ops"])
+    assert any(item["target"] == "room-status" and expected in item["html"] for item in ops), ops
+    return ops, buf
+
+
 def verify(compiler, runtime, work_dir: Path):
     app_dir = aot.ROOT / "examples/rooms-ssr"
     bundle = work_dir / "rooms-ssr-bundle"
-    aot.command([compiler, "build-app", app_dir, "-o", bundle])
+    aot.command([compiler, "build-app", app_dir, "-o", bundle], timeout=120, cpu_limit=90)
 
     proc = subprocess.Popen(
         [
@@ -257,10 +304,7 @@ def verify(compiler, runtime, work_dir: Path):
             "serve",
             "--trusted",
             str(bundle),
-            "--workers",
-            "2",
-            "--host-io",
-            "io.tcp.listen,clock.now_ms",
+            *ROOMS_OPTIONS,
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -284,8 +328,8 @@ def verify(compiler, runtime, work_dir: Path):
         st, hdrs, body = http_req(port, "GET", "/health")
         assert st == 200 and body == "ok"
 
-        st, hdrs, body = http_req(port, "GET", "/assets/wings-live.js")
-        assert st == 200 and "WingsLive" in body
+        st, hdrs, body = http_req(port, "GET", "/assets/rooms.js")
+        assert st == 200 and "WebSocket" in body and "EventSource" in body
 
         # Create room 42 with capacity 2 via HTML form POST -> 303 See Other
         st, hdrs, _ = http_req(
@@ -491,36 +535,34 @@ def verify(compiler, runtime, work_dir: Path):
         try:
             p1, wbuf1 = ws_recv_json(ws1, wbuf1)
             p2, wbuf2 = ws_recv_json(ws2, wbuf2)
-            assert p1["op"] == "reset" and p1["target"] == "room-members" and p1["version"] == 1
-            assert p2["op"] == "reset" and p2["target"] == "room-members" and p2["version"] == 1
+            assert p1["op"] == "reset" and p1["target"] == "room-panel" and p1["version"] == 1
+            assert p2["op"] == "reset" and p2["target"] == "room-panel" and p2["version"] == 1
             assert "Alice" in p1["html"] and "Bob" in p1["html"] and "Carol" in p1["html"]
 
             # Tab 1 filters for "alice", Tab 2 filters for "bob"
-            ws_send_text(ws1, {"event": "set_filter", "filter": "alice"})
-            ws_send_text(ws2, {"event": "set_filter", "filter": "bob"})
+            ws_send_text(ws1, {"event": "set_filter", "params": {"filter": "alice"}})
+            ws_send_text(ws2, {"event": "set_filter", "params": {"filter": "bob"}})
             p1_f, wbuf1 = ws_recv_json(ws1, wbuf1)
             p2_f, wbuf2 = ws_recv_json(ws2, wbuf2)
-            assert p1_f["op"] == "replace" and p1_f["version"] == 2
-            assert "Alice" in p1_f["html"] and "Bob" not in p1_f["html"]
-            assert p2_f["op"] == "replace" and p2_f["version"] == 2
-            assert "Bob" in p2_f["html"] and "Alice" not in p2_f["html"]
+            assert p1_f["version"] == p2_f["version"] == 2
+            assert {item["target"] for item in ops_for(p1_f, "remove")} == {"member-2", "member-4"}
+            assert {item["target"] for item in ops_for(p2_f, "remove")} == {"member-1", "member-4"}
+            assert not ops_for(p1_f, "replace") and not ops_for(p2_f, "replace")
 
             # Tab 2 sends leave for Alice (sid-alice) -> both tabs update with their own filters
             ws_send_text(ws2, {"event": "leave"})
             p1_u, wbuf1 = ws_recv_json(ws1, wbuf1)
-            assert p1_u["op"] == "replace" and "No members" in p1_u["html"]
-
-            # Tab 2 receives replace + status banner
-            p2_u, wbuf2 = ws_recv_json(ws2, wbuf2)
-            assert p2_u["op"] == "replace" and p2_u["target"] == "room-members"
-            assert "Bob" in p2_u["html"] and "Alice" not in p2_u["html"]
-            p2_st, wbuf2 = ws_recv_json(ws2, wbuf2)
-            assert p2_st["target"] == "room-status" and "Left room" in p2_st["html"]
+            assert "No members" in ops_for(p1_u, "append")[0]["html"]
+            assert ops_for(p1_u, "remove")[0]["target"] == "member-1"
+            changed, wbuf2 = mutation(ws2, wbuf2, "Left room")
+            assert any(item["target"] == "member-count" for item in changed)
+            assert not any(item["target"] == "member-2" for item in changed)
 
             # Request explicit reset on Tab 2
             ws_send_text(ws2, {"event": "reset"})
             p2_r, wbuf2 = ws_recv_json(ws2, wbuf2)
-            assert p2_r["op"] == "reset" and p2_r["target"] == "room-members"
+            assert p2_r["op"] == "reset" and p2_r["target"] == "room-panel"
+            assert "Left room" in p2_r["html"] and "Bob" in p2_r["html"] and "Alice" not in p2_r["html"]
 
             # Close Tab 1: releases its LiveView without affecting Tab 2 or room membership
             ws_send_close(ws1)
@@ -536,15 +578,15 @@ def verify(compiler, runtime, work_dir: Path):
             stats = rpc(proc, "stats", [])["reply"]
             assert stats[3] == 1 and stats[4] >= 1, f"unexpected WS stats after closing Tab 1: {stats}"
 
-            # Tab 2 is still alive and receives live updates when Alice rejoins
-            ws_send_text(ws2, {"event": "set_filter", "filter": ""})
+            ws_send_text(ws2, {"event": "clear_filter"})
             p2_all, wbuf2 = ws_recv_json(ws2, wbuf2)
-            assert "Bob" in p2_all["html"] and "Carol" in p2_all["html"]
-            ws_send_text(ws2, {"event": "join", "display_name": "Alice"})
-            p2_j, wbuf2 = ws_recv_json(ws2, wbuf2)
-            assert p2_j["target"] == "room-members" and "Alice" in p2_j["html"]
-            p2_js, wbuf2 = ws_recv_json(ws2, wbuf2)
-            assert p2_js["target"] == "room-status" and "Joined room" in p2_js["html"]
+            assert "Carol" in ops_for(p2_all, "append")[0]["html"]
+            ws_send_text(ws2, {"event": "join", "params": {"display_name": "Alice"}})
+            joined, wbuf2 = mutation(ws2, wbuf2, "Joined room")
+            assert any(item["op"] == "insert" and item["before"] == "member-2" for item in joined)
+            ws_send_text(ws2, {"event": "set_page", "params": {"page": 2, "page_size": 1}})
+            page, wbuf2 = ws_recv_json(ws2, wbuf2)
+            assert {item["target"] for item in ops_for(page, "remove")} == {"member-1", "member-4"}
         finally:
             if ws1 is not None:
                 ws1.close()
@@ -561,6 +603,7 @@ def verify(compiler, runtime, work_dir: Path):
             ws_send_close(ws3)
             ws3.close()
 
+        verify_full_room(proc, port)
         rpc(proc, "stop", [])
     finally:
         proc.terminate()
@@ -579,10 +622,7 @@ def verify(compiler, runtime, work_dir: Path):
             "serve",
             "--trusted",
             str(bundle),
-            "--workers",
-            "2",
-            "--host-io",
-            "io.tcp.listen,clock.now_ms",
+            *ROOMS_OPTIONS,
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,

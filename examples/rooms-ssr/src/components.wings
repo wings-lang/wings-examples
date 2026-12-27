@@ -1,8 +1,6 @@
-// Pure HTML components shared across Mode B (full pages), Mode B+ (htmx/SSE fragments),
-// and Mode C (LiveView component replacement).
-// Components only accept render data; they never read sockets or mutate domain state.
-
 pub import "@web/html" { Html }
+pub import "@live" { Row, Binding, View, Render }
+import "@live" { keyed, bind_text, bind_attr, component, region, render }
 import "@web/html" { attr, text, el, void_el, link, document, html_raw, escape_text, escape_attr }
 pub import "./room" { RoomSnapshot }
 
@@ -12,10 +10,12 @@ pub struct MemberViewOptions {
   page_size: int,
 }
 
-// Shared member list component with stable id="room-members".
-// Carries data-room-instance and data-room-version so browsers apply only newer snapshots
-// and resynchronize if the room instance changes.
-pub fn render_member_list(snap: RoomSnapshot, opts: MemberViewOptions) -> Html {
+struct MemberPage {
+  matched: int,
+  rows: [Row],
+}
+
+fn member_page(snap: RoomSnapshot, opts: MemberViewOptions) -> MemberPage {
   let needle = opts.filter.trim().to_lowercase()
   let size = if opts.page_size <= 0 { 32 } else { opts.page_size }
   let page_num = if opts.page <= 0 { 1 } else { opts.page }
@@ -23,7 +23,7 @@ pub fn render_member_list(snap: RoomSnapshot, opts: MemberViewOptions) -> Html {
   let stop = start + size
 
   var matched = 0
-  var rev_items: [str] = []
+  var rev_items: [Row] = []
   if let arr = json::parse(snap.members_json) {
     let count = arr.len()
     var i = 0
@@ -35,7 +35,9 @@ pub fn render_member_list(snap: RoomSnapshot, opts: MemberViewOptions) -> Html {
         if needle == "" || label.contains(needle) {
           if matched >= start && matched < stop {
             let safe_name = escape_text(name)
-            rev_items = [f"<li data-user-id=\"{uid}\">{safe_name} ({uid})</li>", ..rev_items]
+            let id = f"member-{uid}"
+            let content = html_raw(f"<li id=\"{id}\" data-user-id=\"{uid}\">{safe_name} ({uid})</li>")
+            rev_items = [Row { id: id, content: content }, ..rev_items]
           }
           matched += 1
         }
@@ -43,15 +45,22 @@ pub fn render_member_list(snap: RoomSnapshot, opts: MemberViewOptions) -> Html {
       i += 1
     }
   }
-  var ordered_items: [str] = []
+  var ordered_items: [Row] = []
   for it in rev_items {
     ordered_items = [it, ..ordered_items]
   }
-  let inner = if ordered_items.is_empty() {
-    "<li class=\"empty\">No members</li>"
-  } else {
-    ordered_items.join("")
+  if ordered_items.is_empty() {
+    ordered_items = [Row { id: "members-empty", content: html_raw("<li id=\"members-empty\" class=\"empty\">No members</li>") }]
   }
+  MemberPage { matched: matched, rows: ordered_items }
+}
+
+pub fn render_member_list(snap: RoomSnapshot, opts: MemberViewOptions) -> Html {
+  let result = member_page(snap, opts)
+  let matched = result.matched
+  let page_num = opts.page
+  let items: [str] = [for row in result.rows => row.content.raw]
+  let inner = items.join("")
   let safe_filter = escape_attr(opts.filter)
   html_raw(
     f"<ul id=\"room-members\" data-room-id=\"{snap.room_id}\" data-room-instance=\"{snap.instance_id}\" data-room-version=\"{snap.version}\" data-total=\"{snap.member_count}\" data-capacity=\"{snap.capacity}\" data-filter=\"{safe_filter}\" data-page=\"{page_num}\" data-filtered-total=\"{matched}\">{inner}</ul>"
@@ -65,6 +74,39 @@ pub fn render_status_banner(message: str, is_error: bool) -> Html {
   let cls = if is_error { "error" } else { "ok" }
   let safe_msg = escape_text(message)
   html_raw(f"<div id=\"room-status\" role=\"status\" class=\"{cls}\">{safe_msg}</div>")
+}
+
+fn panel(snap: RoomSnapshot, opts: MemberViewOptions, notice: str, is_error: bool) -> Html {
+  el("section", [attr("id", "room-panel"), attr("aria-label", "Members")], [
+    render_status_banner(notice, is_error),
+    el("h2", [attr("id", "member-count")], [text(f"Members ({snap.member_count}/{snap.capacity})")]),
+    render_member_list(snap, opts),
+  ])
+}
+
+pub fn render_live(view: View, snap: RoomSnapshot, opts: MemberViewOptions, notice: str, is_error: bool, force: bool) -> Render {
+  let members = |target: str| capture(snap: RoomSnapshot, opts: MemberViewOptions) -> [Binding] {
+    let result = member_page(snap, opts)
+    [
+      keyed(target, result.rows),
+      bind_attr(target, "data-room-version", snap.version.to_str()),
+      bind_attr(target, "data-total", snap.member_count.to_str()),
+      bind_attr(target, "data-filter", opts.filter),
+      bind_attr(target, "data-page", opts.page.to_str()),
+      bind_attr(target, "data-filtered-total", result.matched.to_str()),
+      bind_text("member-count", f"Members ({snap.member_count}/{snap.capacity})"),
+    ]
+  }
+  let status = |target: str| capture(notice: str, is_error: bool) -> [Binding] {
+    [component(target, render_status_banner(notice, is_error))]
+  }
+  let full = |_id: str| capture(snap: RoomSnapshot, opts: MemberViewOptions, notice: str, is_error: bool) -> Html {
+    panel(snap, opts, notice, is_error)
+  }
+  let inputs = [snap.instance_id.to_str(), snap.version.to_str(), opts.filter, opts.page.to_str(), opts.page_size.to_str()]
+  let list = region(view, "room-members", inputs, members)
+  let banner = region(view, "room-status", [notice, if is_error { "error" } else { "ok" }], status)
+  render(view, f"room-{snap.instance_id}", [list, banner], force, full)
 }
 
 pub fn render_rooms_index(rooms_json: str, user_name: str, csrf_token: str, notice: str, is_error: bool) -> Html {
@@ -128,6 +170,7 @@ pub fn render_room_page(
   let rid_s = rid.to_str()
   let join_form = el("form", [
     attr("id", "join-form"),
+    attr("w-submit", "join"),
     attr("method", "POST"),
     attr("action", f"/rooms/{rid}/join"),
     attr("hx-post", f"/rooms/{rid}/join"),
@@ -140,6 +183,7 @@ pub fn render_room_page(
   ])
   let leave_form = el("form", [
     attr("id", "leave-form"),
+    attr("w-submit", "leave"),
     attr("method", "POST"),
     attr("action", f"/rooms/{rid}/leave"),
     attr("hx-post", f"/rooms/{rid}/leave"),
@@ -149,12 +193,13 @@ pub fn render_room_page(
     void_el("input", [attr("type", "hidden"), attr("name", "csrf_token"), attr("value", csrf_token)]),
     el("button", [attr("type", "submit")], [text("Leave Room")]),
   ])
-  let filter_form = el("form", [attr("id", "filter-form"), attr("method", "GET"), attr("action", f"/rooms/{rid}")], [
-    el("label", [], [text("Filter "), void_el("input", [attr("type", "text"), attr("name", "filter"), attr("value", opts.filter)])]),
+  let filter_form = el("form", [attr("id", "filter-form"), attr("method", "GET"), attr("action", f"/rooms/{rid}"), attr("w-submit", "set_filter")], [
+    el("label", [], [text("Filter "), void_el("input", [attr("type", "text"), attr("name", "filter"), attr("value", opts.filter), attr("w-change", "set_filter")])]),
     el("button", [attr("type", "submit")], [text("Filter")]),
+    el("button", [attr("type", "button"), attr("hidden", ""), attr("id", "clear-filter"), attr("w-click", "clear_filter")], [text("Clear filter")]),
   ])
   let client_boot = html_raw(
-    "<script src=\"/assets/wings-live.js\"></script><script>(function(){if(!window.WingsLive)return;var r=document.getElementById('room-members');if(!r)return;var mode=new URLSearchParams(location.search).get('mode');if(mode==='live'){var proto=location.protocol==='https:'?'wss:':'ws:';window.WingsLive.connectLive(proto+'//'+location.host+'/rooms/" + rid_s + "/live');}else{window.WingsLive.connectSse('/rooms/" + rid_s + "/events','members','room-members');}})();</script>"
+    "<script src=\"/assets/rooms.js\" data-room=\"" + rid_s + "\"></script>"
   )
   document(f"Room {rid}", [], [
     el("header", [], [
@@ -162,11 +207,7 @@ pub fn render_room_page(
       el("h1", [], [text(f"Room {rid}")]),
       el("p", [], [text("Signed in as "), el("strong", [], [text(user_name)])]),
     ]),
-    render_status_banner(notice, is_error),
-    el("section", [attr("aria-label", "Members")], [
-      el("h2", [], [text(f"Members ({snap.member_count}/{snap.capacity})")]),
-      render_member_list(snap, opts),
-    ]),
+    panel(snap, opts, notice, is_error),
     el("section", [attr("aria-label", "Actions")], [join_form, leave_form, filter_form]),
     client_boot,
   ])

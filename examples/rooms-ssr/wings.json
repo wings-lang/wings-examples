@@ -5,6 +5,9 @@
   "entry": "src/main.wings",
   "start": "Server",
   "dependencies": {
+    "live": {
+      "path": "../../../wings-live"
+    },
     "web": {
       "path": "../../../wings-web"
     }

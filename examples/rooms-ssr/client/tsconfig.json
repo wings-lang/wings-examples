@@ -1,0 +1,4 @@
+{
+  "extends": "../../../../wings-live/tsconfig.json",
+  "include": ["rooms.ts"]
+}
