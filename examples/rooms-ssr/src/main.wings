@@ -11,7 +11,9 @@ import "@web/http" {
 }
 import "@web/session" { Session, SessionStore, check_csrf, check_origin }
 import "@web/sse" { SsePending, SseEnqueue, format_event, sse_pending_new, sse_enqueue, sse_on_written }
-import "@web/ws" { DecodeResult, accept_key, encode_text, encode_pong, encode_close, decode_client_frame }
+import "@web/ws" { accept_key, encode_text }
+import "@live" { Outbox, receive }
+import "./assets" { client_script }
 import "./room" { Room, RoomRegistry, RoomSnapshot, RoomMutation, RoomLookup, decode_snapshot }
 import "./components" {
   MemberViewOptions,
@@ -71,6 +73,7 @@ struct PendingHttp {
 struct SseConn {
   room_id: int,
   room: pid<Room>,
+  opts: MemberViewOptions,
   last_version: int,
   last_instance: int,
   queue: SsePending,
@@ -80,6 +83,7 @@ struct SseConn {
 struct WsConn {
   room_id: int,
   view: pid<LiveView>,
+  outbox: pid<Outbox>,
   recv_buf: bytes,
   write_head: bytes,
   write_tail: bytes,
@@ -130,7 +134,8 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
       w.cancel()
       sse_watch_reqs = sse_watch_reqs.remove(conn)
     }
-    if sse_conns.contains(conn) {
+    if let sc = sse_conns.get(conn) {
+      let _ = sc.room.try_tell(unwatch(conn))
       sse_conns = sse_conns.remove(conn)
       if evicted { cfg = ShardCfg { sse_evictions: cfg.sse_evictions + 1, ..cfg } }
     }
@@ -250,9 +255,8 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
       self.tell(do_send_http(conn, text_response(200, "ok")))
       return
     }
-    if req.method == "GET" && req.path == "/assets/wings-live.js" {
-      let script = "(function(r){'use strict';function pe(h){var b=document.createElement('div');b.innerHTML=h;return b.firstElementChild;}function applySseSnapshot(id,h){var c=document.getElementById(id);if(!c)return false;var n=pe(h);if(!n||n.id!==id)return false;var ci=Number(c.dataset.roomInstance||0),cv=Number(c.dataset.roomVersion||0),ni=Number(n.dataset.roomInstance||0),nv=Number(n.dataset.roomVersion||0);if(ni!==ci||nv>cv){c.replaceWith(n);return true;}return false;}function connectSse(u,ev,id){if(!r.EventSource)return null;var es=new r.EventSource(u);es.addEventListener(ev||'members',function(e){applySseSnapshot(id||'room-members',e.data);});return es;}function connectLive(u,o){o=o||{};var ws=null,g=0,lv=0,cl=false,rm=o.retryMs||500;function send(e,p){if(!ws||ws.readyState!==1)return false;ws.send(JSON.stringify(Object.assign({event:e},p||{})));return true;}function ap(m){if(!m||typeof m.op!=='string')return;var v=Number(m.version||0);if(m.op==='reset'){lv=v;var e=document.getElementById(m.target),n=pe(m.html||'');if(e&&n)e.replaceWith(n);return;}if(v<=lv)return;if(lv>0&&v>lv+1){send('reset',{});return;}var t=document.getElementById(m.target);if(!t){send('reset',{});return;}if(m.op==='replace'){var x=pe(m.html||'');if(x)t.replaceWith(x);}else if(m.op==='append'){var b=document.createElement('div');b.innerHTML=m.html||'';while(b.firstChild)t.appendChild(b.firstChild);}else if(m.op==='remove'){t.remove();}lv=v;}function open(){if(cl||!r.WebSocket)return;g+=1;var mg=g;lv=0;var s=new r.WebSocket(u);ws=s;s.onmessage=function(e){if(mg!==g)return;try{ap(JSON.parse(e.data));}catch(_){}};s.onclose=function(){if(mg!==g||cl)return;r.setTimeout(open,rm);};}open();return{send:send,close:function(){cl=true;if(ws)ws.close();},applyPatch:ap};}r.WingsLive={applySseSnapshot:applySseSnapshot,connectSse:connectSse,connectLive:connectLive};})(typeof window!=='undefined'?window:globalThis);"
-      self.tell(do_send_http(conn, js_response(200, script)))
+    if req.method == "GET" && req.path == "/assets/rooms.js" {
+      self.tell(do_send_http(conn, js_response(200, client_script())))
       return
     }
     let segs = path_segments(req.path)
@@ -329,7 +333,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
       if segs.len() == 3 && req.method == "GET" && s2 == "events" {
         let p = PendingHttp {
           req: req, session: null, room_id: rid, action: "sse",
-          form: #{}, htmx: false, opts: MemberViewOptions { filter: "", page: 1, page_size: 32 },
+          form: #{}, htmx: false, opts: parse_view_opts(req.query),
           notice: "", is_error: false,
         }
         pending_http = pending_http.set(conn, p)
@@ -510,6 +514,10 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
       }
       let raw_name = p.form.get("display_name") ?? user.username
       let name = if raw_name.trim() == "" { user.username } else { raw_name }
+      if name.byte_len() > 96 {
+        self.tell(do_send_error(conn, 400, "Bad Request", "Display name exceeds 96 bytes."))
+        return
+      }
       let _ = room.ask(join(user.user_id, name), timeout: 5s, then: on_room_mutated(conn))
       return
     }
@@ -526,6 +534,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
       sse_conns = sse_conns.set(conn, SseConn {
         room_id: p.room_id,
         room: room,
+        opts: p.opts,
         last_version: 0,
         last_instance: lookup.instance_id,
         queue: sse_pending_new(cfg.sse_max_pending),
@@ -541,12 +550,15 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
       }
       let ws_key = p.req.headers.get("sec-websocket-key") ?? ""
       let accept = accept_key(ws_key)
-      let view = spawn LiveView()
-      view.tell(start(room, p.room_id, user.user_id, user.username, user.can_join, user.can_leave))
+      let outbox = spawn Outbox()
+      let view = spawn LiveView(room, outbox, user.user_id, user.username, user.can_join, user.can_leave)
+      outbox.tell(attach(view))
+      view.tell(start(self, conn))
       pending_http = pending_http.remove(conn)
       ws_conns = ws_conns.set(conn, WsConn {
         room_id: p.room_id,
         view: view,
+        outbox: outbox,
         recv_buf: b"",
         write_head: b"",
         write_tail: b"",
@@ -624,7 +636,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
       Reply::Ok(body) => {
         if body.len() >= 9 && body.at(0) == 0 {
           let _ = hostcall_async("io.tcp.listen", <<9:u8, conn:i64be, b"on_sse_tcp">>, 5s, then: on_sse_subscribed(conn))
-          let w = sc.room.ask(watch(0), timeout: 25s, then: on_sse_watch(conn))
+          let w = sc.room.ask(watch(conn, 0), timeout: 25s, then: on_sse_watch(conn))
           sse_watch_reqs = sse_watch_reqs.set(conn, w)
         } else {
           self.tell(do_drop_sse(conn, false))
@@ -661,7 +673,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
           self.tell(do_drop_sse(conn, false))
           return
         }
-        let html = html_render(render_member_list(snap, MemberViewOptions { filter: "", page: 1, page_size: 32 }))
+        let html = html_render(render_member_list(snap, sc.opts))
         let ev_id = f"{snap.instance_id}-{snap.version}"
         let frame = format_event("members", ev_id, html)
         match sse_enqueue(sc.queue, frame) {
@@ -670,7 +682,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
             return
           }
           SseEnqueue::Coalesced(next_q) => {
-            let w = sc.room.ask(watch(snap.version), timeout: 25s, then: on_sse_watch(conn))
+            let w = sc.room.ask(watch(conn, snap.version), timeout: 25s, then: on_sse_watch(conn))
             sse_watch_reqs = sse_watch_reqs.set(conn, w)
             sse_conns = sse_conns.set(conn, SseConn {
               last_version: snap.version,
@@ -680,7 +692,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
             })
           }
           SseEnqueue::SendNow(next_q, to_send) => {
-            let w = sc.room.ask(watch(snap.version), timeout: 25s, then: on_sse_watch(conn))
+            let w = sc.room.ask(watch(conn, snap.version), timeout: 25s, then: on_sse_watch(conn))
             sse_watch_reqs = sse_watch_reqs.set(conn, w)
             sse_conns = sse_conns.set(conn, SseConn {
               last_version: snap.version,
@@ -693,7 +705,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
         }
       }
       Reply::Timeout => {
-        let w = sc.room.ask(watch(sc.last_version), timeout: 25s, then: on_sse_watch(conn))
+        let w = sc.room.ask(watch(conn, sc.last_version), timeout: 25s, then: on_sse_watch(conn))
         sse_watch_reqs = sse_watch_reqs.set(conn, w)
       }
       _ => {
@@ -776,7 +788,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
       Reply::Ok(body) => {
         if body.len() >= 9 && body.at(0) == 0 {
           let _ = hostcall_async("io.tcp.listen", <<9:u8, conn:i64be, b"on_ws_tcp">>, 5s, then: on_ws_subscribed(conn))
-          let preq = wc.view.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
+          let preq = wc.outbox.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
           ws_patch_reqs = ws_patch_reqs.set(conn, preq)
         } else {
           self.tell(do_drop_ws(conn))
@@ -803,11 +815,11 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
     match res {
       Reply::Ok(patch_json) => {
         self.tell(do_ws_write(conn, encode_text(patch_json), false))
-        let preq = wc.view.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
+        let preq = wc.outbox.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
         ws_patch_reqs = ws_patch_reqs.set(conn, preq)
       }
       Reply::Timeout => {
-        let preq = wc.view.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
+        let preq = wc.outbox.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
         ws_patch_reqs = ws_patch_reqs.set(conn, preq)
       }
       _ => { self.tell(do_drop_ws(conn)) }
@@ -822,51 +834,22 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
     }
     let wc = ws_conns.get(conn) else { return }
     if wc.closing { return }
-    let buf = if wc.recv_buf.len() == 0 { chunk } else { wc.recv_buf + chunk }
-    if buf.len() > MAX_READ_BUF {
+    let incoming = receive(wc.recv_buf, chunk) else {
       self.tell(do_drop_ws(conn))
       return
     }
-    var offset = 0
-    var should_close = false
-    var replies = b""
-    while offset < buf.len() {
-      match decode_client_frame(buf, offset) {
-        DecodeResult::Incomplete => { break }
-        DecodeResult::ProtocolError => {
+    for event in incoming.events {
+      match wc.view.try_tell(browser_event(event)) {
+        Submit::Ok(_) => {}
+        _ => {
           self.tell(do_drop_ws(conn))
           return
         }
-        DecodeResult::Frame(opcode, payload, next_off) => {
-          offset = next_off
-          if opcode == 8 {
-            replies = replies + encode_close()
-            should_close = true
-            break
-          } else if opcode == 9 {
-            replies = replies + encode_pong(payload)
-          } else if opcode == 10 {
-            // Pong frame: ignore
-          } else if opcode == 1 {
-            if let text = payload.try_to_str() {
-              let _ = wc.view.try_tell(handle_event(text))
-            } else {
-              self.tell(do_drop_ws(conn))
-              return
-            }
-          } else {
-            self.tell(do_drop_ws(conn))
-            return
-          }
-        }
       }
     }
-    let rem = if should_close || offset == buf.len() { b"" } else { buf[offset..] }
-    ws_conns = ws_conns.set(conn, WsConn { recv_buf: rem, ..wc })
-    if replies.len() > 0 {
-      self.tell(do_ws_write(conn, replies, should_close))
-    } else if should_close {
-      self.tell(do_drop_ws(conn))
+    ws_conns = ws_conns.set(conn, WsConn { recv_buf: incoming.rest, ..wc })
+    if incoming.reply.len() > 0 {
+      self.tell(do_ws_write(conn, incoming.reply, incoming.closing))
     }
   }
 
@@ -933,7 +916,8 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
       w.cancel()
     }
     sse_watch_reqs = #{}
-    for (conn, _sc) in sse_conns {
+    for (conn, sc) in sse_conns {
+      let _ = sc.room.try_tell(unwatch(conn))
       let _ = hostcall_async("io.tcp.listen", <<7:u8, conn:i64be>>, 5s, then: on_closed)
     }
     sse_conns = #{}

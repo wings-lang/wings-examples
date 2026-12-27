@@ -1,289 +1,135 @@
-// Mode C: Stateful LiveView actor.
-// Owns per-page UI state (filter, page, page_size, render_version), watches the Room actor,
-// validates declared browser events, renders HTML using Mode B components, and delivers
-// replace / append / remove / reset JSON patches to the connection owner.
-
-import "@web/live" { PatchOp, encode_patch_with_meta, parse_event }
+import "@live" { View, Outbox, mount, unmount, handle_event }
 import "./room" { Room, RoomSnapshot, RoomMutation, decode_snapshot }
-import "./components" { MemberViewOptions, render_member_list, render_status_banner }
+import "./components" { MemberViewOptions, render_live }
 
-struct ViewInfo {
-  room_id: int,
-  user_id: int,
-  username: str,
-  can_join: bool,
-  can_leave: bool,
-  filter: str,
-  page: int,
-  page_size: int,
-  render_version: int,
-  last_room_instance: int,
-  last_room_version: int,
-  stopped: bool,
-}
-
-fn append_str(items: [str], item: str) -> [str] {
-  if items.len() >= 16 { return [item] }
-  var rev: [str] = [item]
-  var reversed_in: [str] = []
-  for x in items {
-    reversed_in = [x, ..reversed_in]
-  }
-  for x in reversed_in {
-    rev = [x, ..rev]
-  }
-  rev
-}
-
-fn make_meta(v: ViewInfo) -> json {
-  let m1 = json::object().set("room_instance", json::int(v.last_room_instance))
-  let m2 = m1.set("room_version", json::int(v.last_room_version))
-  let m3 = m2.set("filter", json::str(v.filter))
-  m3.set("page", json::int(v.page))
-}
-
-pub actor LiveView {
-  state room_pid: pid<Room>? = null
-  state info = ViewInfo {
-    room_id: 0, user_id: 0, username: "", can_join: false, can_leave: false,
-    filter: "", page: 1, page_size: 32, render_version: 0,
-    last_room_instance: 0, last_room_version: 0, stopped: false,
-  }
-  state current_snap: RoomSnapshot? = null
+pub actor LiveView(room: pid<Room>, sink: pid<Outbox>, uid: int, name: str, join_allowed: bool, leave_allowed: bool) {
+  state source = room
+  state output = sink
+  state user_id = uid
+  state username = name
+  state can_join = join_allowed
+  state can_leave = leave_allowed
+  state view: View = mount("room-panel")
+  state options = MemberViewOptions { filter: "", page: 1, page_size: 32 }
+  state current: RoomSnapshot? = null
+  state notice = ""
+  state error = false
   state watch_req: req? = null
-  state pending_patches: [str] = []
-  state patch_waiter: ReplyTo<str>? = null
+  state subscription = 0
 
-  on push_patch(payload: str) {
-    if info.stopped { return }
-    if let waiter = patch_waiter {
-      patch_waiter = null
-      let _ = waiter.reply(payload)
-      return
-    }
-    pending_patches = append_str(pending_patches, payload)
+  pub on start(owner: pid, conn: int) {
+    subscription = conn
+    owner.monitor(owner_down)
+    output.monitor(output_down)
+    source.monitor(room_down)
+    self.tell(watch_room)
   }
 
-  on arm_watch(known_version: int) {
-    if info.stopped { return }
-    if let r = room_pid {
-      if let prev = watch_req {
-        prev.cancel()
-      }
-      watch_req = r.ask(watch(known_version), timeout: 25s, then: on_room_watch)
-    }
+  on watch_room {
+    let version = if let snap = current { snap.version } else { 0 }
+    watch_req = source.ask(watch(subscription, version), timeout: 25s, then: on_room_watch)
   }
 
-  pub on start(room: pid<Room>, rid: int, uid: int, uname: str, allow_join: bool, allow_leave: bool) {
-    room_pid = room
-    info = ViewInfo {
-      room_id: rid, user_id: uid, username: uname, can_join: allow_join, can_leave: allow_leave, ..info
-    }
-    room.monitor(on_room_down)
-    self.tell(arm_watch(0))
-  }
-
-  pub on next_patch -> str {
-    if !pending_patches.is_empty() {
-      var first = ""
-      var rest_rev: [str] = []
-      var idx = 0
-      for item in pending_patches {
-        if idx == 0 { first = item }
-        else { rest_rev = [item, ..rest_rev] }
-        idx += 1
-      }
-      var rest: [str] = []
-      for item in rest_rev {
-        rest = [item, ..rest]
-      }
-      pending_patches = rest
-      return first
-    }
-    let h = defer_reply()
-    patch_waiter = h
-    h
-  }
-
-  on reply on_room_watch(_id: req, res: Reply<str>) {
+  on reply on_room_watch(_id: req, result: Reply<str>) {
     watch_req = null
-    if info.stopped { return }
-    match res {
+    match result {
       Reply::Ok(raw) => {
-        let snap = decode_snapshot(raw) else {
-          self.tell(arm_watch(info.last_room_version))
-          return
+        let snap = decode_snapshot(raw) else { self.tell(close); return }
+        let newer = if let old = current { snap.version > old.version } else { true }
+        if newer {
+          current = snap
+          self.tell(refresh(false))
         }
-        let is_initial = current_snap == null || snap.instance_id != info.last_room_instance
-        let changed = is_initial || snap.version > info.last_room_version
-        current_snap = snap
-        info = ViewInfo { last_room_instance: snap.instance_id, last_room_version: snap.version, ..info }
-        if changed {
-          info = ViewInfo { render_version: info.render_version + 1, ..info }
-          let opts = MemberViewOptions { filter: info.filter, page: info.page, page_size: info.page_size }
-          let frag = render_member_list(snap, opts)
-          let op = if is_initial { PatchOp::Reset } else { PatchOp::Replace }
-          self.tell(push_patch(encode_patch_with_meta(op, "room-members", info.render_version, frag, make_meta(info))))
-        }
-        self.tell(arm_watch(info.last_room_version))
       }
-      Reply::Timeout => {
-        self.tell(arm_watch(info.last_room_version))
-      }
-      _ => {
-        info = ViewInfo { render_version: info.render_version + 1, ..info }
-        let frag = render_status_banner("Room unavailable", true)
-        self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
+      Reply::Timeout => {}
+      _ => { self.tell(status("Room unavailable", true)); return }
+    }
+    self.tell(watch_room)
+  }
+
+  on refresh(force: bool) {
+    let snap = current else { return }
+    let result = render_live(view, snap, options, notice, error, force)
+    view = result.view
+    if result.payload != "" {
+      match output.try_tell(publish(result.payload)) {
+        Submit::Ok(_) => {}
+        _ => { self.tell(close) }
       }
     }
   }
 
-  on down on_room_down(_dead: pid<Room>, _reason: ExitReason) {
-    room_pid = null
-    info = ViewInfo { render_version: info.render_version + 1, ..info }
-    let frag = render_status_banner("Room closed", true)
-    self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
+  on status(message: str, failed: bool) {
+    notice = message
+    error = failed
+    self.tell(refresh(false))
   }
 
-  pub on handle_event(raw_json: str) {
-    if info.stopped { return }
-    let ev = parse_event(raw_json) else {
-      info = ViewInfo { render_version: info.render_version + 1, ..info }
-      let frag = render_status_banner("Invalid event payload", true)
-      self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
+  pub on browser_event(raw: str) {
+    let event = handle_event(view, raw, ["join", "leave", "set_filter", "clear_filter", "set_page"]) else {
+      self.tell(status("Invalid event", true))
       return
     }
-    if ev.name == "set_filter" {
-      let next_filter = if let fval = ev.params.get("filter") { fval.as_str() ?? "" } else { "" }
-      info = ViewInfo { filter: next_filter, page: 1, ..info }
-      if let snap = current_snap {
-        info = ViewInfo { render_version: info.render_version + 1, ..info }
-        let opts = MemberViewOptions { filter: info.filter, page: info.page, page_size: info.page_size }
-        let frag = render_member_list(snap, opts)
-        self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-members", info.render_version, frag, make_meta(info))))
-      }
+    let params = event.params
+    if event.name == "join" {
+      if !can_join { self.tell(status("Forbidden: cannot join room", true)); return }
+      let supplied = params.get("display_name")?.as_str() ?? ""
+      let display = if supplied.trim() == "" { username } else { supplied }
+      if display.byte_len() > 96 { self.tell(status("Display name exceeds 96 bytes", true)); return }
+      let _ = source.ask(join(user_id, display), timeout: 5s, then: on_mutation)
       return
     }
-    if ev.name == "set_page" {
-      var next_page = info.page
-      var next_size = info.page_size
-      if let pval = ev.params.get("page") {
-        if let p = pval.as_int() { if p > 0 { next_page = p } }
-      }
-      if let sval = ev.params.get("page_size") {
-        if let s = sval.as_int() { if s > 0 && s <= 32 { next_size = s } }
-      }
-      info = ViewInfo { page: next_page, page_size: next_size, ..info }
-      if let snap = current_snap {
-        info = ViewInfo { render_version: info.render_version + 1, ..info }
-        let opts = MemberViewOptions { filter: info.filter, page: info.page, page_size: info.page_size }
-        let frag = render_member_list(snap, opts)
-        self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-members", info.render_version, frag, make_meta(info))))
-      }
+    if event.name == "leave" {
+      if !can_leave { self.tell(status("Forbidden: cannot leave room", true)); return }
+      let _ = source.ask(leave(user_id), timeout: 5s, then: on_mutation)
       return
     }
-    if ev.name == "reset" {
-      if let snap = current_snap {
-        info = ViewInfo { render_version: info.render_version + 1, ..info }
-        let opts = MemberViewOptions { filter: info.filter, page: info.page, page_size: info.page_size }
-        let frag = render_member_list(snap, opts)
-        self.tell(push_patch(encode_patch_with_meta(PatchOp::Reset, "room-members", info.render_version, frag, make_meta(info))))
-      } else {
-        self.tell(arm_watch(0))
-      }
-      return
+    if event.name == "set_filter" || event.name == "clear_filter" {
+      let value = if event.name == "clear_filter" { "" } else { params.get("filter")?.as_str() ?? "" }
+      if value.byte_len() > 256 { self.tell(status("Filter too long", true)); return }
+      options = MemberViewOptions { filter: value, page: 1, ..options }
     }
-    if ev.name == "join" {
-      if !info.can_join {
-        info = ViewInfo { render_version: info.render_version + 1, ..info }
-        let frag = render_status_banner("Forbidden: cannot join room", true)
-        self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
-        return
-      }
-      let r = room_pid else {
-        info = ViewInfo { render_version: info.render_version + 1, ..info }
-        let frag = render_status_banner("Room not found", true)
-        self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
-        return
-      }
-      let name = if let nval = ev.params.get("display_name") {
-        let s = nval.as_str() ?? info.username
-        if s.trim() == "" { info.username } else { s }
-      } else { info.username }
-      let _ = r.ask(join(info.user_id, name), timeout: 5s, then: on_room_mutation)
-      return
+    if event.name == "set_page" {
+      let page = params.get("page")?.as_int() ?? options.page
+      let size = params.get("page_size")?.as_int() ?? options.page_size
+      if page <= 0 || page > 32 || size <= 0 || size > 32 { self.tell(status("Invalid page", true)); return }
+      options = MemberViewOptions { page: page, page_size: size, ..options }
     }
-    if ev.name == "leave" {
-      if !info.can_leave {
-        info = ViewInfo { render_version: info.render_version + 1, ..info }
-        let frag = render_status_banner("Forbidden: cannot leave room", true)
-        self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
-        return
-      }
-      let r = room_pid else {
-        info = ViewInfo { render_version: info.render_version + 1, ..info }
-        let frag = render_status_banner("Room not found", true)
-        self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
-        return
-      }
-      let _ = r.ask(leave(info.user_id), timeout: 5s, then: on_room_mutation)
-      return
-    }
-    info = ViewInfo { render_version: info.render_version + 1, ..info }
-    let frag = render_status_banner(f"Unknown event: {ev.name}", true)
-    self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
+    self.tell(refresh(event.name == "reset"))
   }
 
-  on reply on_room_mutation(_id: req, res: Reply<RoomMutation>) {
-    if info.stopped { return }
-    match res {
-      Reply::Ok(mut_res) => {
-        let snap = RoomSnapshot {
-          room_id: mut_res.room_id,
-          instance_id: mut_res.instance_id,
-          version: mut_res.version,
-          capacity: mut_res.capacity,
-          member_count: mut_res.member_count,
-          members_json: mut_res.members_json,
+  on reply on_mutation(_id: req, result: Reply<RoomMutation>) {
+    match result {
+      Reply::Ok(update) => {
+        let newer = if let old = current { update.version > old.version } else { true }
+        if newer {
+          current = RoomSnapshot {
+            room_id: update.room_id, instance_id: update.instance_id, version: update.version,
+            capacity: update.capacity, member_count: update.member_count, members_json: update.members_json,
+          }
         }
-        let changed = current_snap == null || snap.instance_id != info.last_room_instance || snap.version > info.last_room_version
-        current_snap = snap
-        info = ViewInfo { last_room_instance: snap.instance_id, last_room_version: snap.version, ..info }
-        if changed {
-          info = ViewInfo { render_version: info.render_version + 1, ..info }
-          let opts = MemberViewOptions { filter: info.filter, page: info.page, page_size: info.page_size }
-          let frag = render_member_list(snap, opts)
-          self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-members", info.render_version, frag, make_meta(info))))
-          self.tell(arm_watch(info.last_room_version))
-        }
-        let status_msg = match mut_res.status {
+        let message = match update.status {
           "full" => "Room is full",
           "present" => "Already a member",
           "absent" => "Not in room",
           "joined" => "Joined room",
           "left" => "Left room",
-          _ => "",
+          _ => "Room action failed",
         }
-        if status_msg != "" {
-          info = ViewInfo { render_version: info.render_version + 1, ..info }
-          let frag = render_status_banner(status_msg, mut_res.status == "full")
-          self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
-        }
+        self.tell(status(message, update.status == "full" || message == "Room action failed"))
       }
-      _ => {
-        info = ViewInfo { render_version: info.render_version + 1, ..info }
-        let frag = render_status_banner("Room action failed", true)
-        self.tell(push_patch(encode_patch_with_meta(PatchOp::Replace, "room-status", info.render_version, frag, make_meta(info))))
-      }
+      _ => { self.tell(status("Room action failed", true)) }
     }
   }
 
+  on down room_down(_dead: pid<Room>, _reason: ExitReason) { self.tell(status("Room closed", true)) }
+  on down owner_down(_dead: pid, _reason: ExitReason) { self.tell(close) }
+  on down output_down(_dead: pid<Outbox>, _reason: ExitReason) { self.tell(close) }
+
   pub on close {
-    info = ViewInfo { stopped: true, ..info }
-    if let w = watch_req {
-      w.cancel()
-      watch_req = null
-    }
+    view = unmount(view)
+    if let pending = watch_req { pending.cancel() }
+    let _ = source.try_tell(unwatch(subscription))
     self.stop()
   }
 }

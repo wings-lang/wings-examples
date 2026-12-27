@@ -71,7 +71,7 @@ pub actor Room {
   state idle_ms = 300000
   state version = 1
   state users: map<int, str> = #{}
-  state waiters: [ReplyTo<str>] = []
+  state waiters: map<int, ReplyTo<str>> = #{}
   state touched = false
 
   pub on start(owner: pid, id: int, inst: int, capacity: int, idle_window_ms: int) {
@@ -97,7 +97,7 @@ pub actor Room {
   }
 
   pub on join(user_id: int, display_name: str) -> RoomMutation {
-    if user_id <= 0 {
+    if user_id <= 0 || display_name.byte_len() > 96 {
       let s = make_snapshot(room_id, instance_id, version, limit, users)
       return RoomMutation { status: "invalid_id", room_id: s.room_id, instance_id: s.instance_id, version: s.version, capacity: s.capacity, member_count: s.member_count, members_json: s.members_json }
     }
@@ -115,10 +115,10 @@ pub actor Room {
     version += 1
     let snap = make_snapshot(room_id, instance_id, version, limit, users)
     let encoded = json::object().set("room_id", json::int(snap.room_id)).set("instance_id", json::int(snap.instance_id)).set("version", json::int(snap.version)).set("capacity", json::int(snap.capacity)).set("member_count", json::int(snap.member_count)).set("members_json", json::str(snap.members_json)).render()
-    for handle in waiters {
+    for (_conn, handle) in waiters {
       let _ = handle.reply(encoded)
     }
-    waiters = []
+    waiters = #{}
     RoomMutation { status: "joined", room_id: snap.room_id, instance_id: snap.instance_id, version: snap.version, capacity: snap.capacity, member_count: snap.member_count, members_json: snap.members_json }
   }
 
@@ -136,10 +136,10 @@ pub actor Room {
     version += 1
     let snap = make_snapshot(room_id, instance_id, version, limit, users)
     let encoded = json::object().set("room_id", json::int(snap.room_id)).set("instance_id", json::int(snap.instance_id)).set("version", json::int(snap.version)).set("capacity", json::int(snap.capacity)).set("member_count", json::int(snap.member_count)).set("members_json", json::str(snap.members_json)).render()
-    for handle in waiters {
+    for (_conn, handle) in waiters {
       let _ = handle.reply(encoded)
     }
-    waiters = []
+    waiters = #{}
     RoomMutation { status: "left", room_id: snap.room_id, instance_id: snap.instance_id, version: snap.version, capacity: snap.capacity, member_count: snap.member_count, members_json: snap.members_json }
   }
 
@@ -148,14 +148,17 @@ pub actor Room {
     make_snapshot(room_id, instance_id, version, limit, users)
   }
 
-  pub on watch(known_version: int) -> str {
+  pub on unwatch(conn: int) { waiters = waiters.remove(conn) }
+
+  pub on watch(conn: int, known_version: int) -> str {
     touched = true
+    waiters = waiters.remove(conn)
     if version > known_version {
       let snap = make_snapshot(room_id, instance_id, version, limit, users)
       return json::object().set("room_id", json::int(snap.room_id)).set("instance_id", json::int(snap.instance_id)).set("version", json::int(snap.version)).set("capacity", json::int(snap.capacity)).set("member_count", json::int(snap.member_count)).set("members_json", json::str(snap.members_json)).render()
     }
     let h = defer_reply()
-    waiters = [h, ..waiters]
+    waiters = waiters.set(conn, h)
     h
   }
 

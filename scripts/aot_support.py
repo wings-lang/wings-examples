@@ -1,3 +1,4 @@
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -54,7 +55,7 @@ def kill_group(child):
     return before_cleanup
 
 
-def command(arguments, text="", expected=0, timeout=30, *, cwd=ROOT):
+def command(arguments, text="", expected=0, timeout=30, *, cwd=ROOT, cpu_limit=20):
     arguments = [str(argument) for argument in arguments]
     started = time.monotonic()
     with subprocess.Popen(
@@ -65,7 +66,7 @@ def command(arguments, text="", expected=0, timeout=30, *, cwd=ROOT):
         text=True,
         cwd=cwd,
         start_new_session=True,
-        preexec_fn=limit_child,
+        preexec_fn=partial(limit_child, cpu_limit),
     ) as child:
         try:
             stdout, stderr = child.communicate(input=text, timeout=timeout)
