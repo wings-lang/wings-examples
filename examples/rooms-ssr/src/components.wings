@@ -1,6 +1,6 @@
 pub import "@web/html" { Html }
 pub import "@live" { Row, Binding, View, Render }
-import "@live" { keyed, bind_text, bind_attr, component, region, render }
+import "@live" { keyed, bind_text, bind_attr, component, region, render_with }
 import "@web/html" { attr, text, el, void_el, link, document, html_raw, escape_text, escape_attr }
 pub import "./room" { RoomSnapshot }
 
@@ -84,7 +84,16 @@ fn panel(snap: RoomSnapshot, opts: MemberViewOptions, notice: str, is_error: boo
   ])
 }
 
-pub fn render_live(view: View, snap: RoomSnapshot, opts: MemberViewOptions, notice: str, is_error: bool, force: bool) -> Render {
+pub fn render_live(
+  view: View,
+  snap: RoomSnapshot,
+  opts: MemberViewOptions,
+  notice: str,
+  is_error: bool,
+  force: bool,
+  ack_ref: int,
+  commands: [json],
+) -> Render {
   let members = |target: str| capture(snap: RoomSnapshot, opts: MemberViewOptions) -> [Binding] {
     let result = member_page(snap, opts)
     [
@@ -106,7 +115,7 @@ pub fn render_live(view: View, snap: RoomSnapshot, opts: MemberViewOptions, noti
   let inputs = [snap.instance_id.to_str(), snap.version.to_str(), opts.filter, opts.page.to_str(), opts.page_size.to_str()]
   let list = region(view, "room-members", inputs, members)
   let banner = region(view, "room-status", [notice, if is_error { "error" } else { "ok" }], status)
-  render(view, f"room-{snap.instance_id}", [list, banner], force, full)
+  render_with(view, f"room-{snap.instance_id}", [list, banner], force, full, ack_ref, commands, [])
 }
 
 pub fn render_rooms_index(rooms_json: str, user_name: str, csrf_token: str, notice: str, is_error: bool) -> Html {
@@ -179,7 +188,7 @@ pub fn render_room_page(
   ], [
     void_el("input", [attr("type", "hidden"), attr("name", "csrf_token"), attr("value", csrf_token)]),
     el("label", [], [text("Display name "), void_el("input", [attr("type", "text"), attr("name", "display_name"), attr("value", user_name)])]),
-    el("button", [attr("type", "submit")], [text("Join Room")]),
+    el("button", [attr("type", "submit"), attr("w-disable-with", "Joining...")], [text("Join Room")]),
   ])
   let leave_form = el("form", [
     attr("id", "leave-form"),
@@ -191,7 +200,7 @@ pub fn render_room_page(
     attr("hx-swap", "outerHTML"),
   ], [
     void_el("input", [attr("type", "hidden"), attr("name", "csrf_token"), attr("value", csrf_token)]),
-    el("button", [attr("type", "submit")], [text("Leave Room")]),
+    el("button", [attr("type", "submit"), attr("w-disable-with", "Leaving...")], [text("Leave Room")]),
   ])
   let filter_form = el("form", [attr("id", "filter-form"), attr("method", "GET"), attr("action", f"/rooms/{rid}"), attr("w-submit", "set_filter")], [
     el("label", [], [text("Filter "), void_el("input", [attr("type", "text"), attr("name", "filter"), attr("value", opts.filter), attr("w-change", "set_filter")])]),

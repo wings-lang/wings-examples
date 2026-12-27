@@ -1,4 +1,4 @@
-import "@live" { View, Outbox, mount, unmount, handle_event }
+import "@live" { View, Outbox, mount, unmount, handle_event, replace_patch }
 import "./room" { Room, RoomSnapshot, RoomMutation, decode_snapshot }
 import "./components" { MemberViewOptions, render_live }
 
@@ -38,19 +38,25 @@ pub actor LiveView(room: pid<Room>, sink: pid<Outbox>, uid: int, name: str, join
         let newer = if let old = current { snap.version > old.version } else { true }
         if newer {
           current = snap
-          self.tell(refresh(false))
+          self.tell(refresh(false, 0, ""))
         }
       }
       Reply::Timeout => {}
-      _ => { self.tell(status("Room unavailable", true)); return }
+      _ => { self.tell(status("Room unavailable", true, 0)); return }
     }
     self.tell(watch_room)
   }
 
-  on refresh(force: bool) {
+  on refresh(force: bool, ack_ref: int, patch_url: str) {
     let snap = current else { return }
-    let result = render_live(view, snap, options, notice, error, force)
+    var commands: [json] = []
+    if patch_url != "" { commands = [replace_patch(patch_url)] }
+    let result = render_live(view, snap, options, notice, error, force, ack_ref, commands)
     view = result.view
+    if result.oversized {
+      self.tell(close)
+      return
+    }
     if result.payload != "" {
       match output.try_tell(publish(result.payload)) {
         Submit::Ok(_) => {}
@@ -59,46 +65,55 @@ pub actor LiveView(room: pid<Room>, sink: pid<Outbox>, uid: int, name: str, join
     }
   }
 
-  on status(message: str, failed: bool) {
+  on status(message: str, failed: bool, ack_ref: int) {
     notice = message
     error = failed
-    self.tell(refresh(false))
+    self.tell(refresh(false, ack_ref, ""))
   }
 
   pub on browser_event(raw: str) {
     let event = handle_event(view, raw, ["join", "leave", "set_filter", "clear_filter", "set_page"]) else {
-      self.tell(status("Invalid event", true))
+      self.tell(status("Invalid event", true, 0))
       return
     }
     let params = event.params
+    let ack = event.ack_ref
     if event.name == "join" {
-      if !can_join { self.tell(status("Forbidden: cannot join room", true)); return }
+      if !can_join { self.tell(status("Forbidden: cannot join room", true, ack)); return }
       let supplied = params.get("display_name")?.as_str() ?? ""
       let display = if supplied.trim() == "" { username } else { supplied }
-      if display.byte_len() > 96 { self.tell(status("Display name exceeds 96 bytes", true)); return }
-      let _ = source.ask(join(user_id, display), timeout: 5s, then: on_mutation)
+      if display.byte_len() > 96 { self.tell(status("Display name exceeds 96 bytes", true, ack)); return }
+      let _ = source.ask(join(user_id, display), timeout: 5s, then: on_mutation(ack))
       return
     }
     if event.name == "leave" {
-      if !can_leave { self.tell(status("Forbidden: cannot leave room", true)); return }
-      let _ = source.ask(leave(user_id), timeout: 5s, then: on_mutation)
+      if !can_leave { self.tell(status("Forbidden: cannot leave room", true, ack)); return }
+      let _ = source.ask(leave(user_id), timeout: 5s, then: on_mutation(ack))
       return
     }
+    var patch_url = ""
     if event.name == "set_filter" || event.name == "clear_filter" {
       let value = if event.name == "clear_filter" { "" } else { params.get("filter")?.as_str() ?? "" }
-      if value.byte_len() > 256 { self.tell(status("Filter too long", true)); return }
+      if value.byte_len() > 256 { self.tell(status("Filter too long", true, ack)); return }
       options = MemberViewOptions { filter: value, page: 1, ..options }
+      if let snap = current {
+        patch_url = if value == "" {
+          f"/rooms/{snap.room_id}?mode=live"
+        } else {
+          f"/rooms/{snap.room_id}?mode=live&filter={value}"
+        }
+      }
     }
     if event.name == "set_page" {
       let page = params.get("page")?.as_int() ?? options.page
       let size = params.get("page_size")?.as_int() ?? options.page_size
-      if page <= 0 || page > 32 || size <= 0 || size > 32 { self.tell(status("Invalid page", true)); return }
+      if page <= 0 || page > 32 || size <= 0 || size > 32 { self.tell(status("Invalid page", true, ack)); return }
       options = MemberViewOptions { page: page, page_size: size, ..options }
     }
-    self.tell(refresh(event.name == "reset"))
+    self.tell(refresh(event.name == "reset", ack, patch_url))
   }
 
-  on reply on_mutation(_id: req, result: Reply<RoomMutation>) {
+  on reply on_mutation(_id: req, ack_ref: int, result: Reply<RoomMutation>) {
     match result {
       Reply::Ok(update) => {
         let newer = if let old = current { update.version > old.version } else { true }
@@ -116,13 +131,13 @@ pub actor LiveView(room: pid<Room>, sink: pid<Outbox>, uid: int, name: str, join
           "left" => "Left room",
           _ => "Room action failed",
         }
-        self.tell(status(message, update.status == "full" || message == "Room action failed"))
+        self.tell(status(message, update.status == "full" || message == "Room action failed", ack_ref))
       }
-      _ => { self.tell(status("Room action failed", true)) }
+      _ => { self.tell(status("Room action failed", true, ack_ref)) }
     }
   }
 
-  on down room_down(_dead: pid<Room>, _reason: ExitReason) { self.tell(status("Room closed", true)) }
+  on down room_down(_dead: pid<Room>, _reason: ExitReason) { self.tell(status("Room closed", true, 0)) }
   on down owner_down(_dead: pid, _reason: ExitReason) { self.tell(close) }
   on down output_down(_dead: pid<Outbox>, _reason: ExitReason) { self.tell(close) }
 
