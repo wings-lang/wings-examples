@@ -12,7 +12,7 @@ import "@web/http" {
 import "@web/session" { Session, SessionStore, check_csrf, check_origin }
 import "@web/sse" { SsePending, SseEnqueue, format_event, sse_pending_new, sse_enqueue, sse_on_written }
 import "@web/ws" { accept_key, encode_text }
-import "@live" { Outbox, receive }
+import "@live" { Outbox, DEFAULT_MAX_READ_BUF, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_FRAMES, receive_with, ping_frame }
 import "./assets" { client_script }
 import "./room" { Room, RoomRegistry, RoomSnapshot, RoomMutation, RoomLookup, decode_snapshot }
 import "./components" {
@@ -85,6 +85,8 @@ struct WsConn {
   view: pid<LiveView>,
   outbox: pid<Outbox>,
   recv_buf: bytes,
+  frag_buf: bytes,
+  frag_active: bool,
   write_head: bytes,
   write_tail: bytes,
   blocked: bool,
@@ -560,6 +562,8 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
         view: view,
         outbox: outbox,
         recv_buf: b"",
+        frag_buf: b"",
+        frag_active: false,
         write_head: b"",
         write_tail: b"",
         blocked: false,
@@ -819,6 +823,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
         ws_patch_reqs = ws_patch_reqs.set(conn, preq)
       }
       Reply::Timeout => {
+        self.tell(do_ws_write(conn, ping_frame(), false))
         let preq = wc.outbox.ask(next_patch(), timeout: 25s, then: on_ws_patch(conn))
         ws_patch_reqs = ws_patch_reqs.set(conn, preq)
       }
@@ -834,7 +839,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
     }
     let wc = ws_conns.get(conn) else { return }
     if wc.closing { return }
-    let incoming = receive(wc.recv_buf, chunk) else {
+    let incoming = receive_with(wc.recv_buf, wc.frag_buf, wc.frag_active, chunk, DEFAULT_MAX_READ_BUF, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_FRAMES) else {
       self.tell(do_drop_ws(conn))
       return
     }
@@ -847,7 +852,7 @@ pub actor HttpShard(parent: pid<Server>, registry: pid<RoomRegistry>, sessions: 
         }
       }
     }
-    ws_conns = ws_conns.set(conn, WsConn { recv_buf: incoming.rest, ..wc })
+    ws_conns = ws_conns.set(conn, WsConn { recv_buf: incoming.rest, frag_buf: incoming.frag_buf, frag_active: incoming.frag_active, ..wc })
     if incoming.reply.len() > 0 {
       self.tell(do_ws_write(conn, incoming.reply, incoming.closing))
     }

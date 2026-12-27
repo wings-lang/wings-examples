@@ -8,7 +8,7 @@ actor Scenario {
   pub on run -> bool {
     let snap = RoomSnapshot { room_id: 1, instance_id: 1, version: 1, capacity: 4, member_count: 0, members_json: "[]" }
     let opts = MemberViewOptions { filter: "", page: 1, page_size: 32 }
-    let first = render_live(mount("room-panel"), snap, opts, "", false, false)
+    let first = render_live(mount("room-panel"), snap, opts, "", false, false, 0, [])
     let output = spawn Outbox()
     output.monitor(output_down)
     output.tell(attach(self))

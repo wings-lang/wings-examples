@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rooms-ssr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout wings-examples
+        uses: actions/checkout@v4
+        with:
+          path: wings-examples
+
+      - name: Checkout wings-web
+        uses: actions/checkout@v4
+        with:
+          repository: wings-lang/wings-web
+          path: wings-web
+
+      - name: Checkout wings-live
+        uses: actions/checkout@v4
+        with:
+          repository: wings-lang/wings-live
+          path: wings-live
+
+      - name: Checkout wings
+        uses: actions/checkout@v4
+        with:
+          repository: wings-lang/wings
+          path: wings
+
+      - name: Install LLVM 23
+        working-directory: wings
+        run: ./scripts/install_llvm.sh
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wings
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: wings-live/package-lock.json
+
+      - name: Build Wings compiler and runtime
+        working-directory: wings
+        run: cargo build --release --locked -p wings-compiler -p wings-runtime --bins
+
+      - name: Install client dependencies and verify embedded bundle
+        working-directory: wings-live
+        run: |
+          npm ci
+          npm run embed -- ../wings-examples/examples/rooms-ssr/client/rooms.ts ../wings-examples/examples/rooms-ssr/src/assets.wings --check
+
+      - name: Verify rooms-ssr end-to-end and browser checks
+        working-directory: wings-examples
+        run: |
+          export WINGS_BIN_DIR="$GITHUB_WORKSPACE/wings/target/release"
+          export PATH="$WINGS_BIN_DIR:$PATH"
+          (cd examples/rooms-ssr && wings check . && wings test src/live_tests.wings)
+          python3 scripts/verify_rooms_ssr.py
+          python3 scripts/live_rooms.py --browser --views 8
